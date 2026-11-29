@@ -571,6 +571,22 @@ def test_visitor_log_filters_and_loads_older_events(stack: tuple[FakeGitHub, str
 
 ZOOMED = re.compile(r"\bzoomed\b")
 
+# What Safari on a Mac sends for a trackpad pinch at x, y; Chromium has no
+# GestureEvent. Returns which of the events the page prevented.
+SAFARI_PINCH = """([x, y, scales]) => {
+  const image = document.querySelector('#lightbox-stage img');
+  const send = (type, scale) => {
+    const event = new UIEvent(type, { bubbles: true, cancelable: true });
+    Object.defineProperties(event, { scale: { value: scale }, clientX: { value: x }, clientY: { value: y } });
+    return !image.dispatchEvent(event);
+  };
+  return [
+    send('gesturestart', 1),
+    ...scales.map((scale) => send('gesturechange', scale)),
+    send('gestureend', scales.at(-1)),
+  ];
+}"""
+
 
 def test_photos_sort_by_when_they_were_taken(stack: tuple[FakeGitHub, str], browser: Browser) -> None:
     _, base = stack
@@ -670,12 +686,20 @@ def test_photos_zoom_and_pan_with_a_mouse_and_keys(stack: tuple[FakeGitHub, str]
     page.keyboard.press("0")
     expect(image).not_to_have_class(ZOOMED)
 
-    # Ctrl + wheel, which is how browsers report a trackpad pinch, zooms around the pointer.
+    # Ctrl + wheel, which is how most browsers report a trackpad pinch, zooms around the pointer.
     page.mouse.move(x, y)
     page.keyboard.down("Control")
     page.mouse.wheel(0, -100)
     page.keyboard.up("Control")
     expect(image).to_have_class(ZOOMED)
+    assert photo_point(image, x, y) == pytest.approx([0.4, 0.45], abs=0.003)
+
+    # So does Safari's pinch, relative to the zoom it starts from, instead of zooming the page.
+    page.keyboard.press("0")
+    expect(image).not_to_have_class(ZOOMED)
+    assert page.evaluate(SAFARI_PINCH, [x, y, [1.3, 1.6]]) == [True] * 4
+    assert page.evaluate(SAFARI_PINCH, [x, y, [1.5, 1.25]]) == [True] * 4
+    expect(image).to_have_attribute("style", re.compile(r"scale\(2\)"))
     assert photo_point(image, x, y) == pytest.approx([0.4, 0.45], abs=0.003)
 
     # The next photo, and this one when it comes back, start out fitted again.
@@ -714,6 +738,11 @@ def test_photos_pinch_zoom_and_swipe_on_a_phone(stack: tuple[FakeGitHub, str], b
     assert box
     cx, cy = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
     send = touchscreen(page)
+
+    # Safari's gesture events come with every pinch here, which the fingers already
+    # zoom, so they are left to the browser.
+    assert page.evaluate(SAFARI_PINCH, [cx, cy, [2.5]]) == [False] * 3
+    expect(image).not_to_have_class(ZOOMED)
 
     # Two fingers spreading from 60 to 150 px apart zoom the photo 2.5 times, not the page.
     send("touchStart", (cx - 30, cy), (cx + 30, cy))

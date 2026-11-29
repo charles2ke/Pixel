@@ -1323,9 +1323,20 @@ function setupSwipe() {
 
 // ------------------------------------------------------------------- zoom
 // Photos zoom with a double tap or double click, a pinch, ctrl + wheel (which
-// is how browsers report a trackpad pinch) and the + - 0 keys. Once zoomed in,
-// a drag or the wheel pans. The zoom lives in a CSS transform on the image.
-const zoom = { scale: 1, x: 0, y: 0, pointers: new Map(), pinch: null, pan: null, press: null, tap: null };
+// is how most browsers report a trackpad pinch; Safari on a Mac sends gesture
+// events) and the + - 0 keys. Once zoomed in, a drag or the wheel pans. The
+// zoom lives in a CSS transform on the image.
+const zoom = {
+  scale: 1,
+  x: 0,
+  y: 0,
+  pointers: new Map(),
+  pinch: null,
+  pan: null,
+  press: null,
+  tap: null,
+  gesture: null, // the scale a Safari trackpad pinch started from
+};
 
 function zoomImage() {
   return $("#lightbox").hidden ? null : $("#lightbox-stage").querySelector("img");
@@ -1390,7 +1401,7 @@ function zoomCentered(scale) {
 }
 
 function resetZoom() {
-  Object.assign(zoom, { scale: 1, x: 0, y: 0, pinch: null, pan: null, press: null, tap: null });
+  Object.assign(zoom, { scale: 1, x: 0, y: 0, pinch: null, pan: null, press: null, tap: null, gesture: null });
   zoom.pointers.clear();
   const image = zoomImage();
   if (image) applyZoom(image, false);
@@ -1492,6 +1503,17 @@ function onZoomWheel(event) {
   }
 }
 
+// Safari on a Mac reports a trackpad pinch as gesture events, whose scale is
+// the pinch's so far.
+function onZoomGesture(event) {
+  const image = zoomImage();
+  if (!image) return;
+  event.preventDefault(); // or Safari zooms the whole page
+  if (event.type === "gesturestart") zoom.gesture = zoom.scale;
+  else if (event.type === "gestureend") zoom.gesture = null;
+  else if (zoom.gesture) zoomAt(image, zoom.gesture * event.scale, event.clientX, event.clientY, false);
+}
+
 function setupZoom() {
   const stage = $("#lightbox-stage");
   stage.addEventListener("pointerdown", onZoomPointerDown);
@@ -1499,6 +1521,11 @@ function setupZoom() {
   stage.addEventListener("pointerup", onZoomPointerUp);
   stage.addEventListener("pointercancel", onZoomPointerUp);
   stage.addEventListener("wheel", onZoomWheel, { passive: false });
+  // Touch screens send gesture events too, alongside the pointers that already
+  // zoom the photo, so only a computer without one listens to them.
+  if (!navigator.maxTouchPoints) {
+    for (const type of ["gesturestart", "gesturechange", "gestureend"]) stage.addEventListener(type, onZoomGesture);
+  }
   stage.addEventListener("dragstart", (event) => event.target.tagName === "IMG" && event.preventDefault());
   // A resized window or an opened details panel changes the room the photo has.
   new ResizeObserver(() => {
