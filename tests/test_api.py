@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import struct
+import threading
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -382,6 +383,47 @@ def test_identical_files_uploaded_together_are_stored_once(
     assert sorted(response.status_code for response in responses) == [200, 200, 200, 201]
     assert len({response.json()["id"] for response in responses}) == 1
     assert len(items) == 1
+
+
+def test_upload_detects_media_moved_while_blob_is_uploaded(
+    github: tuple[FakeGitHub, str], client: TestClient, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state, _ = github
+    sign_in(client, OWNER)
+    source = create_album(client, "Source")
+    target = create_album(client, "Target")
+    moved = upload(client, source, "original.jpg", jpeg()).json()["id"]
+    blob_ready, resume = threading.Event(), threading.Event()
+    create_blob = store.create_blob
+
+    def pause_upload(db, data: bytes) -> str:
+        sha = create_blob(db, data)
+        blob_ready.set()
+        assert resume.wait(10)
+        return sha
+
+    with make_client(settings) as uploader:
+        sign_in(uploader, OWNER)
+        assert uploader.get(f"/api/albums/{source}").json()["items"][0]["id"] == moved
+        monkeypatch.setattr(store, "create_blob", pause_upload)
+        with ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(upload, uploader, target, "copy.jpg", jpeg())
+            try:
+                assert blob_ready.wait(10)
+                response = client.post(
+                    f"/api/albums/{source}/media/move", json={"ids": [moved], "album": target}
+                )
+                assert response.status_code == 200, response.text
+                head = state.repos[DATA_REPO].heads["main"]
+            finally:
+                resume.set()
+            result = pending.result(timeout=10)
+
+    assert result.status_code == 200, result.text
+    assert result.json()["duplicate"] is True and result.json()["id"] == moved
+    assert state.repos[DATA_REPO].heads["main"] == head
+    assert [item["id"] for item in client.get(f"/api/albums/{target}").json()["items"]] == [moved]
+    assert [event["event"] for event in client.get("/api/audit").json()["events"]].count("upload") == 1
 
 
 def test_delete_media_and_album(github: tuple[FakeGitHub, str], client: TestClient) -> None:

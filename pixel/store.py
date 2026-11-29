@@ -520,6 +520,10 @@ def add_media(
         blobs = {target: create_blob(db, content) for target, content in files.items()}
         with WRITE_LOCK:
             album = get_album(db, album_id)  # it may have been deleted during the upload
+            refresh(db, MEDIA)
+            existing = _find_copy(db, folder, album["_id"], sha)
+            if existing is not None:
+                return existing, False
             commit_files(
                 db, {}, message=f"pixel: upload {name} to {album.get('title', album_id)}", blobs=blobs
             )
