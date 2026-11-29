@@ -11,9 +11,9 @@ import io
 import re
 import unicodedata
 import zipfile
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from typing import Callable, Iterable, Iterator, List, Optional, Sequence, Tuple
+from datetime import UTC, datetime
 
 from gitdb import NotFoundError
 
@@ -67,14 +67,14 @@ def _numbered_name(stem: str, extension: str, number: int) -> str:
     return f"{stem}{marker}{extension_suffix}"
 
 
-def unique_names(names: Iterable[str]) -> List[str]:
+def unique_names(names: Iterable[str]) -> list[str]:
     """Number repeated names (``photo (2).jpg``) so no member replaces another.
 
     Names are compared case-insensitively and after Unicode normalization, as
     Windows and macOS filesystems do.
     """
     taken = set()
-    unique: List[str] = []
+    unique: list[str] = []
     for name in names:
         candidate = _truncate_name(name)
         stem, dot, extension = candidate.rpartition(".")
@@ -89,14 +89,14 @@ def unique_names(names: Iterable[str]) -> List[str]:
     return unique
 
 
-def zip_time(value: Optional[str]) -> Tuple[int, int, int, int, int, int]:
+def zip_time(value: str | None) -> tuple[int, int, int, int, int, int]:
     """Convert an RFC 3339 timestamp to a ZIP member time (UTC)."""
     try:
         moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except ValueError:
-        moment = datetime.now(timezone.utc)
+        moment = datetime.now(UTC)
     if moment.tzinfo is not None:
-        moment = moment.astimezone(timezone.utc)
+        moment = moment.astimezone(UTC)
     # The ZIP format cannot represent times outside 1980-2107.
     if moment.year < 1980:
         return (1980, 1, 1, 0, 0, 0)
@@ -111,8 +111,8 @@ class Entry:
     :class:`NotFoundError` when the file cannot be read."""
 
     name: str
-    size: Optional[int]
-    modified: Optional[str]
+    size: int | None
+    modified: str | None
     fetch: Callable[[], Iterator[bytes]]
 
 
@@ -125,7 +125,7 @@ class _Sink(io.RawIOBase):
 
     def __init__(self) -> None:
         super().__init__()
-        self._chunks: List[bytes] = []
+        self._chunks: list[bytes] = []
         self.buffered = 0
         self._offset = 0
 
@@ -156,7 +156,7 @@ def stream_zip(entries: Sequence[Entry]) -> Iterator[bytes]:
     archive instead of failing a download that is already under way.
     """
     sink = _Sink()
-    missing: List[str] = []
+    missing: list[str] = []
     with zipfile.ZipFile(sink, mode="w", compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
         for entry in entries:
             try:

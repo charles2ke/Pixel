@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.14-slim
 
 # git is needed to install the gitdb-py dependency from GitHub.
 RUN apt-get update \

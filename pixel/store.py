@@ -15,7 +15,8 @@ from __future__ import annotations
 import logging
 import re
 import threading
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from collections.abc import Iterable
+from typing import Any
 
 from gitdb import (
     CacheEntry,
@@ -37,7 +38,7 @@ log = logging.getLogger("pixel.store")
 
 #: Sniffed media type -> (kind, file extension). Anything else is rejected, so
 #: nothing that a browser could execute (HTML, SVG, ...) is ever stored.
-MEDIA_TYPES: Dict[str, Tuple[str, str]] = {
+MEDIA_TYPES: dict[str, tuple[str, str]] = {
     "image/jpeg": ("photo", "jpg"),
     "image/png": ("photo", "png"),
     "image/gif": ("photo", "gif"),
@@ -77,7 +78,7 @@ class StoreError(Exception):
         self.status = status
 
 
-def sniff(data: bytes) -> Optional[str]:
+def sniff(data: bytes) -> str | None:
     """Return the media type of ``data`` from its magic bytes, or ``None``."""
     head = data[:32]
     if head.startswith(b"\xff\xd8\xff"):
@@ -124,7 +125,7 @@ def clean_text(value: Any, *, limit: int, field: str, required: bool = False, mu
     return text
 
 
-def clean_filename(name: Optional[str]) -> str:
+def clean_filename(name: str | None) -> str:
     base = (name or "").replace("\\", "/").rsplit("/", 1)[-1]
     base = re.sub(r"[\x00-\x1f\x7f\"]", "", base).strip()
     return base[:200] or "upload"
@@ -137,7 +138,7 @@ def check_id(value: str, what: str) -> str:
         raise StoreError(f"invalid {what} id", 404) from exc
 
 
-def clean_ids(ids: Any) -> List[str]:
+def clean_ids(ids: Any) -> list[str]:
     """Validate a selection of media ids sent by the browser (duplicates dropped)."""
     if not isinstance(ids, list) or not ids:
         raise StoreError("select at least one photo or video")
@@ -149,7 +150,7 @@ def clean_ids(ids: Any) -> List[str]:
         raise StoreError("invalid media id") from exc
 
 
-def open_db(settings: Settings, token: Optional[str]) -> GitDb:
+def open_db(settings: Settings, token: str | None) -> GitDb:
     """Open the data repository with a visitor's token (``None`` = anonymous)."""
     return GitDb(
         settings.repo,
@@ -168,7 +169,7 @@ def open_db(settings: Settings, token: Optional[str]) -> GitDb:
     )
 
 
-def safe_media_path(settings: Settings, path: Any) -> Optional[str]:
+def safe_media_path(settings: Settings, path: Any) -> str | None:
     """Only serve files below the media root, whatever a document claims."""
     if not isinstance(path, str) or ".." in path.split("/") or "\\" in path:
         return None
@@ -177,9 +178,9 @@ def safe_media_path(settings: Settings, path: Any) -> Optional[str]:
     return path
 
 
-def media_files(settings: Settings, item: Dict[str, Any], action: str = "delete") -> List[str]:
+def media_files(settings: Settings, item: dict[str, Any], action: str = "delete") -> list[str]:
     """Return the stored file paths of ``item``, refusing any outside the media folder."""
-    files: List[str] = []
+    files: list[str] = []
     for field in ("path", "thumb"):
         value = item.get(field)
         if value is None:
@@ -216,7 +217,7 @@ def refresh(db: GitDb, collection: str) -> None:
             db.cache.set(path, CacheEntry(sha=sha))
 
 
-def album_counts(db: GitDb) -> Optional[Dict[str, int]]:
+def album_counts(db: GitDb) -> dict[str, int] | None:
     """Return ``{album id: number of items}`` from GitDb's album index.
 
     GitDb has no public reader for its index files, so this uses the cached,
@@ -234,22 +235,22 @@ def album_counts(db: GitDb) -> Optional[Dict[str, int]]:
     return {str(album_id): len(ids) for album_id, ids in values.items() if isinstance(ids, list)}
 
 
-def _existing_files(db: GitDb, paths: Iterable[str]) -> Dict[str, str]:
+def _existing_files(db: GitDb, paths: Iterable[str]) -> dict[str, str]:
     """Return ``{path: blob sha}`` for those of ``paths`` present on the branch."""
     wanted = list(paths)
-    found: Dict[str, str] = {}
+    found: dict[str, str] = {}
     for folder in sorted({path.rsplit("/", 1)[0] for path in wanted}):
         found.update(tree_blobs(db, folder))
     return {path: found[path] for path in wanted if path in found}
 
 
-def _describe(items: List[Dict[str, Any]]) -> str:
+def _describe(items: list[dict[str, Any]]) -> str:
     if len(items) == 1:
         return str(items[0].get("filename") or items[0].get("_id"))
     return f"{len(items)} items"
 
 
-def _pick(items: List[Dict[str, Any]], wanted: List[str]) -> List[Dict[str, Any]]:
+def _pick(items: list[dict[str, Any]], wanted: list[str]) -> list[dict[str, Any]]:
     """Return the ``wanted`` items of an album, refusing ids that are not in it."""
     by_id = {str(item.get("_id")): item for item in items}
     missing = sum(1 for media_id in wanted if media_id not in by_id)
@@ -259,14 +260,14 @@ def _pick(items: List[Dict[str, Any]], wanted: List[str]) -> List[Dict[str, Any]
     return [by_id[media_id] for media_id in wanted]
 
 
-def _first_other(items: List[Dict[str, Any]], gone: Iterable[str]) -> Optional[str]:
+def _first_other(items: list[dict[str, Any]], gone: Iterable[str]) -> str | None:
     excluded = set(gone)
     left = [str(item["_id"]) for item in items if str(item.get("_id")) not in excluded]
     return left[0] if left else None
 
 
 # ----------------------------------------------------------------- albums
-def public_album(album: Dict[str, Any]) -> Dict[str, Any]:
+def public_album(album: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": album.get("_id"),
         "title": album.get("title", ""),
@@ -277,7 +278,7 @@ def public_album(album: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def public_media(item: Dict[str, Any]) -> Dict[str, Any]:
+def public_media(item: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": item.get("_id"),
         "album": item.get("album"),
@@ -293,10 +294,10 @@ def public_media(item: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def list_albums(db: GitDb) -> List[Dict[str, Any]]:
+def list_albums(db: GitDb) -> list[dict[str, Any]]:
     refresh(db, ALBUMS)
     counts = album_counts(db)
-    albums: List[Dict[str, Any]] = []
+    albums: list[dict[str, Any]] = []
     for album in db.collection(ALBUMS).all():
         public = public_album(album)
         public["count"] = None if counts is None else counts.get(str(public["id"]), 0)
@@ -305,21 +306,21 @@ def list_albums(db: GitDb) -> List[Dict[str, Any]]:
     return albums
 
 
-def get_album(db: GitDb, album_id: str) -> Dict[str, Any]:
+def get_album(db: GitDb, album_id: str) -> dict[str, Any]:
     album = db.collection(ALBUMS).get(check_id(album_id, "album"))
     if album is None:
         raise StoreError("album not found", 404)
     return album
 
 
-def album_media(db: GitDb, album_id: str) -> List[Dict[str, Any]]:
+def album_media(db: GitDb, album_id: str) -> list[dict[str, Any]]:
     refresh(db, MEDIA)
     items = db.collection(MEDIA).find_by("album", album_id)
     items.sort(key=lambda item: str(item.get("_id", "")))
     return items
 
 
-def create_album(db: GitDb, title: Any, description: Any, actor: str) -> Dict[str, Any]:
+def create_album(db: GitDb, title: Any, description: Any, actor: str) -> dict[str, Any]:
     document = {
         "title": clean_text(title, limit=MAX_TITLE, field="title", required=True),
         "description": clean_text(description, limit=MAX_DESCRIPTION, field="description", multiline=True),
@@ -332,9 +333,9 @@ def create_album(db: GitDb, title: Any, description: Any, actor: str) -> Dict[st
     return created or {**document, "_id": album_id}
 
 
-def update_album(db: GitDb, album_id: str, changes: Dict[str, Any]) -> Dict[str, Any]:
+def update_album(db: GitDb, album_id: str, changes: dict[str, Any]) -> dict[str, Any]:
     """Change any of an album's ``title``, ``description`` and ``cover``."""
-    patch: Dict[str, Any] = {}
+    patch: dict[str, Any] = {}
     if "title" in changes:
         patch["title"] = clean_text(changes["title"], limit=MAX_TITLE, field="title", required=True)
     if "description" in changes:
@@ -394,7 +395,7 @@ def delete_album(settings: Settings, db: GitDb, album_id: str, *, with_media: bo
 
 
 # ------------------------------------------------------------------ media
-def get_media(db: GitDb, media_id: str) -> Dict[str, Any]:
+def get_media(db: GitDb, media_id: str) -> dict[str, Any]:
     item = db.collection(MEDIA).get(check_id(media_id, "media"))
     if item is None:
         raise StoreError("photo or video not found", 404)
@@ -406,11 +407,11 @@ def add_media(
     settings: Settings,
     album_id: str,
     *,
-    filename: Optional[str],
+    filename: str | None,
     data: bytes,
-    thumb: Optional[bytes],
+    thumb: bytes | None,
     actor: str,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     album = get_album(db, album_id)
     if not data:
         raise StoreError("the file is empty")
@@ -460,9 +461,9 @@ def add_media(
     return {**document, "_id": media_id}
 
 
-def update_media(db: GitDb, media_id: str, changes: Dict[str, Any]) -> Dict[str, Any]:
+def update_media(db: GitDb, media_id: str, changes: dict[str, Any]) -> dict[str, Any]:
     """Change a photo or video's ``title`` and/or ``description`` (its caption)."""
-    patch: Dict[str, Any] = {}
+    patch: dict[str, Any] = {}
     if "title" in changes:
         patch["title"] = clean_text(changes["title"], limit=MAX_TITLE, field="title", required=True)
     if "description" in changes:
@@ -480,9 +481,9 @@ def update_media(db: GitDb, media_id: str, changes: Dict[str, Any]) -> Dict[str,
 def _remove(
     settings: Settings,
     db: GitDb,
-    album: Optional[Dict[str, Any]],
-    items: List[Dict[str, Any]],
-    siblings: Optional[List[Dict[str, Any]]] = None,
+    album: dict[str, Any] | None,
+    items: list[dict[str, Any]],
+    siblings: list[dict[str, Any]] | None = None,
 ) -> None:
     """Delete ``items``: documents (and a stale cover) in one commit, then their files."""
     files = [path for item in items for path in media_files(settings, item)]
@@ -500,11 +501,11 @@ def _remove(
         commit_files(db, {}, sorted(existing), message=f"pixel: delete files of {label}")
 
 
-def delete_media(settings: Settings, db: GitDb, media_id: str) -> Dict[str, Any]:
+def delete_media(settings: Settings, db: GitDb, media_id: str) -> dict[str, Any]:
     with WRITE_LOCK:
         item = get_media(db, media_id)
         media_files(settings, item)  # refuse an invalid document before anything is written
-        album: Optional[Dict[str, Any]] = None
+        album: dict[str, Any] | None = None
         album_id = item.get("album")
         if isinstance(album_id, str):
             try:
@@ -515,7 +516,7 @@ def delete_media(settings: Settings, db: GitDb, media_id: str) -> Dict[str, Any]
     return item
 
 
-def delete_media_many(settings: Settings, db: GitDb, album_id: str, ids: Any) -> List[Dict[str, Any]]:
+def delete_media_many(settings: Settings, db: GitDb, album_id: str, ids: Any) -> list[dict[str, Any]]:
     """Delete a selection of an album's photos and videos in one go."""
     wanted = clean_ids(ids)
     with WRITE_LOCK:
@@ -528,7 +529,7 @@ def delete_media_many(settings: Settings, db: GitDb, album_id: str, ids: Any) ->
 
 def move_media(
     settings: Settings, db: GitDb, album_id: str, ids: Any, target_id: Any
-) -> List[Dict[str, Any]]:
+) -> list[dict[str, Any]]:
     """Move a selection of photos and videos, files included, to another album.
 
     The files are copied to the target folder (existing blobs are reused, so no
@@ -548,7 +549,7 @@ def move_media(
         siblings = album_media(db, source["_id"])
         items = _pick(siblings, wanted)
         folder = f"{settings.media_root}/{target['_id']}"
-        moves: Dict[str, str] = {}
+        moves: dict[str, str] = {}
         for item in items:
             for path in media_files(settings, item, "move"):
                 moves[path] = f"{folder}/{path.rsplit('/', 1)[1]}"

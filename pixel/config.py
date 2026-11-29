@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Mapping, Optional
 
 from gitdb import DEFAULT_API_URL, DEFAULT_RAW_URL
 
 
-def _flag(value: Optional[str], default: bool) -> bool:
+def _flag(value: str | None, default: bool) -> bool:
     if value is None or value == "":
         return default
     return value.strip().lower() in {"1", "true", "yes", "on"}
@@ -31,16 +31,16 @@ class Settings:
     #: Largest accepted upload in bytes. GitHub rejects files above 100 MB.
     max_upload_bytes: int = 50 * 1024 * 1024
     #: Repository receiving the visitor audit log (defaults to ``repo``).
-    audit_repo: Optional[str] = None
-    audit_branch: Optional[str] = None
+    audit_repo: str | None = None
+    audit_branch: str | None = None
     #: Server-held token with Contents write access to ``audit_repo``. Only
     #: ever used to append audit events, never to read photos or videos.
-    audit_token: Optional[str] = field(default=None, repr=False)
+    audit_token: str | None = field(default=None, repr=False)
     audit_flush_seconds: float = 10.0
     #: Trust ``X-Forwarded-For`` for the visitor address (behind a proxy).
     trust_proxy: bool = False
     #: Force the ``Secure`` cookie flag (otherwise derived from the request scheme).
-    cookie_secure: Optional[bool] = None
+    cookie_secure: bool | None = None
     #: Seconds a session may stay idle / live at most.
     session_idle_seconds: int = 2 * 60 * 60
     session_max_seconds: int = 12 * 60 * 60
@@ -52,7 +52,7 @@ class Settings:
         return bool(self.audit_token)
 
     @classmethod
-    def from_env(cls, env: Optional[Mapping[str, str]] = None) -> Settings:
+    def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
         env = os.environ if env is None else env
         repo = env.get("PIXEL_REPO", "").strip()
         if repo.count("/") != 1 or not all(repo.split("/")):

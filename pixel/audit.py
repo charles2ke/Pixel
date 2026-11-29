@@ -13,7 +13,7 @@ import json
 import logging
 import threading
 from bisect import bisect_left
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 from gitdb import GitDb, GitDbError, GitHubClient, new_id
 
@@ -39,12 +39,12 @@ class AuditLog:
             # Everyone who can read the album could read visitors' IP addresses,
             # and uploaders could rewrite the log.
             raise RuntimeError("PIXEL_AUDIT_REPO must be a separate, private repository")
-        self._pending: List[Dict[str, Any]] = []
+        self._pending: list[dict[str, Any]] = []
         self._lock = threading.Lock()
         self._flush_lock = threading.Lock()
         self._stop = threading.Event()
-        self._thread: Optional[threading.Thread] = None
-        self.db: Optional[GitDb] = None
+        self._thread: threading.Thread | None = None
+        self.db: GitDb | None = None
         if self.enabled:
             self.db = GitDb(
                 self.repo,
@@ -93,7 +93,7 @@ class AuditLog:
 
     # --------------------------------------------------------------- events
     def record(self, event: str, **fields: Any) -> None:
-        entry: Dict[str, Any] = {"event": event}
+        entry: dict[str, Any] = {"event": event}
         for key, value in fields.items():
             if value is None:
                 continue
@@ -122,7 +122,7 @@ class AuditLog:
                 # keeps the log in the order the events happened.
                 ids = sorted(new_id() for _ in batch)
                 with self.db.batch(message=f"pixel audit: {len(batch)} event(s)") as writer:
-                    for key, entry in zip(ids, batch):
+                    for key, entry in zip(ids, batch, strict=True):
                         writer.put(AUDIT, key, entry)
             except GitDbError as exc:
                 log.error("could not write %d audit event(s): %s", len(batch), exc)
@@ -135,10 +135,10 @@ class AuditLog:
         self,
         limit: int = 200,
         *,
-        before: Optional[str] = None,
-        event: Optional[str] = None,
-        who: Optional[str] = None,
-    ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+        before: str | None = None,
+        event: str | None = None,
+        who: str | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None]:
         """Return events newest first, plus the cursor (``before``) of older ones.
 
         ``event`` keeps one kind of event; ``who`` keeps events whose login or
@@ -157,7 +157,7 @@ class AuditLog:
         filtered = bool(event or needle)
         budget = SCAN_LIMIT if filtered else limit
         window = max(limit, 250) if filtered else limit
-        found: List[Dict[str, Any]] = []
+        found: list[dict[str, Any]] = []
         while end > 0 and budget > 0:
             start = max(0, end - min(window, budget))
             budget -= end - start
@@ -174,7 +174,7 @@ class AuditLog:
         return _public(found), ids[end] if end > 0 else None
 
 
-def _matches(document: Dict[str, Any], event: Optional[str], needle: str) -> bool:
+def _matches(document: dict[str, Any], event: str | None, needle: str) -> bool:
     if event and document.get("event") != event:
         return False
     if not needle:
@@ -183,7 +183,7 @@ def _matches(document: Dict[str, Any], event: Optional[str], needle: str) -> boo
     return any(isinstance(value, str) and needle in value.lower() for value in values)
 
 
-def _public(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _public(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [
         {key: value for key, value in event.items() if key not in {"_rev", "_updated_at"}} for event in events
     ]

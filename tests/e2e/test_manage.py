@@ -10,8 +10,8 @@ from __future__ import annotations
 import io
 import re
 import zipfile
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Iterator, List, Tuple
 
 import pytest
 from PIL import Image
@@ -44,7 +44,7 @@ PASTE_SCREENSHOT = """async () => {
 
 
 @pytest.fixture(scope="module")
-def stack() -> Iterator[Tuple[FakeGitHub, str]]:
+def stack() -> Iterator[tuple[FakeGitHub, str]]:
     state = FakeGitHub()
     state.add_user(OWNER, "charles2ke")
     state.add_user(FRIEND, "friend")
@@ -74,7 +74,7 @@ def thumbnail(seed: int) -> bytes:
 
 def signed_in(
     browser: Browser, base: str, token: str = OWNER, **kwargs: object
-) -> Tuple[BrowserContext, Page]:
+) -> tuple[BrowserContext, Page]:
     context = new_context(browser, base, **{"viewport": DESKTOP, **kwargs})
     page = context.new_page()
     page.goto("/")
@@ -102,7 +102,7 @@ def make_album(page: Page, title: str, photos: int = 0) -> str:
     return album
 
 
-def open_album(page: Page, album: str, count: int) -> List[str]:
+def open_album(page: Page, album: str, count: int) -> list[str]:
     """Show an album; returns the ids of its photos and videos in order."""
     page.goto(f"/#/album/{album}")
     tiles = page.locator(".tile")
@@ -116,7 +116,7 @@ def wait_for_photo(page: Page) -> None:
     expect(image).not_to_have_js_property("naturalWidth", 0)
 
 
-def zip_names(path: Path) -> List[str]:
+def zip_names(path: Path) -> list[str]:
     with zipfile.ZipFile(path) as archive:
         assert archive.testzip() is None
         names = archive.namelist()
@@ -124,7 +124,7 @@ def zip_names(path: Path) -> List[str]:
         return sorted(names)
 
 
-def test_owner_edits_album_and_photo_details(stack: Tuple[FakeGitHub, str], browser: Browser) -> None:
+def test_owner_edits_album_and_photo_details(stack: tuple[FakeGitHub, str], browser: Browser) -> None:
     _, base = stack
     context, page = signed_in(browser, base)
     album = make_album(page, "Road trip", photos=3)
@@ -211,7 +211,7 @@ def test_owner_edits_album_and_photo_details(stack: Tuple[FakeGitHub, str], brow
 
 
 def test_owner_selects_downloads_moves_and_deletes(
-    stack: Tuple[FakeGitHub, str], browser: Browser, tmp_path: Path
+    stack: tuple[FakeGitHub, str], browser: Browser, tmp_path: Path
 ) -> None:
     state, base = stack
     context, page = signed_in(browser, base)
@@ -306,7 +306,7 @@ def test_owner_selects_downloads_moves_and_deletes(
     context.close()
 
 
-def test_slideshow_plays_the_album_once(stack: Tuple[FakeGitHub, str], browser: Browser) -> None:
+def test_slideshow_plays_the_album_once(stack: tuple[FakeGitHub, str], browser: Browser) -> None:
     _, base = stack
     context = new_context(browser, base, viewport=DESKTOP)
     page = context.new_page()
@@ -344,7 +344,7 @@ def test_slideshow_plays_the_album_once(stack: Tuple[FakeGitHub, str], browser: 
     context.close()
 
 
-def test_owner_pastes_and_retries_uploads(stack: Tuple[FakeGitHub, str], browser: Browser) -> None:
+def test_owner_pastes_and_retries_uploads(stack: tuple[FakeGitHub, str], browser: Browser) -> None:
     _, base = stack
     context, page = signed_in(browser, base)
     album = make_album(page, "Clipboard")
@@ -388,7 +388,7 @@ def test_owner_pastes_and_retries_uploads(stack: Tuple[FakeGitHub, str], browser
 
 
 def test_upload_tasks_do_not_cross_authenticated_sessions(
-    stack: Tuple[FakeGitHub, str], browser: Browser
+    stack: tuple[FakeGitHub, str], browser: Browser
 ) -> None:
     _, base = stack
     context, page = signed_in(browser, base)
@@ -426,7 +426,7 @@ def test_upload_tasks_do_not_cross_authenticated_sessions(
 
 
 def test_viewer_can_select_and_download_but_not_change(
-    stack: Tuple[FakeGitHub, str], browser: Browser
+    stack: tuple[FakeGitHub, str], browser: Browser
 ) -> None:
     _, base = stack
     owner, page = signed_in(browser, base)
@@ -456,7 +456,7 @@ def test_viewer_can_select_and_download_but_not_change(
     context.close()
 
 
-def test_selection_and_details_fit_an_iphone(stack: Tuple[FakeGitHub, str], browser: Browser) -> None:
+def test_selection_and_details_fit_an_iphone(stack: tuple[FakeGitHub, str], browser: Browser) -> None:
     _, base = stack
     context, page = signed_in(
         browser,
@@ -494,7 +494,7 @@ def test_selection_and_details_fit_an_iphone(stack: Tuple[FakeGitHub, str], brow
     context.close()
 
 
-def test_visitor_log_filters_and_loads_older_events(stack: Tuple[FakeGitHub, str], browser: Browser) -> None:
+def test_visitor_log_filters_and_loads_older_events(stack: tuple[FakeGitHub, str], browser: Browser) -> None:
     _, base = stack
     context, page = signed_in(browser, base)
     album = make_album(page, "Popular")

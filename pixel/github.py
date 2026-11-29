@@ -14,8 +14,9 @@ from __future__ import annotations
 
 import base64
 import time
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence
+from typing import Any
 from urllib.parse import quote
 
 import requests
@@ -42,7 +43,7 @@ class Access:
     def none(cls) -> Access:
         return cls(can_view=False, can_write=False, is_admin=False, private=True)
 
-    def as_dict(self) -> Dict[str, bool]:
+    def as_dict(self) -> dict[str, bool]:
         return {
             "can_view": self.can_view,
             "can_write": self.can_write,
@@ -72,7 +73,7 @@ def repository_access(client: GitHubClient, repo: str) -> Access:
     return Access(can_view=can_view, can_write=can_view and push, is_admin=admin, private=private)
 
 
-def current_user(client: GitHubClient) -> Dict[str, Any]:
+def current_user(client: GitHubClient) -> dict[str, Any]:
     """Return ``login``/``avatar_url`` for the token owner."""
     payload = client.get_json("/user")
     return {"login": str(payload.get("login", "")), "avatar_url": payload.get("avatar_url")}
@@ -92,7 +93,7 @@ def create_blob(db: GitDb, data: bytes) -> str:
     return str(response.json()["sha"])
 
 
-def tree_blobs(db: GitDb, folder: str) -> Dict[str, str]:
+def tree_blobs(db: GitDb, folder: str) -> dict[str, str]:
     """Return ``{path: blob sha}`` for every file below ``folder`` on the branch.
 
     One request lists the whole folder. A folder that does not exist yields an
@@ -120,9 +121,9 @@ def commit_files(
     deletes: Sequence[str] = (),
     *,
     message: str,
-    blobs: Optional[Mapping[str, str]] = None,
+    blobs: Mapping[str, str] | None = None,
     retries: int = 3,
-) -> Optional[str]:
+) -> str | None:
     """Commit binary files (and removals) to ``db``'s branch in one commit.
 
     ``blobs`` places already uploaded blobs (``{path: sha}``) without sending
@@ -133,24 +134,24 @@ def commit_files(
     """
     client = db.client
     repo = db.repo
-    shas: Dict[str, str] = dict(blobs or {})
+    shas: dict[str, str] = dict(blobs or {})
     for path, data in puts.items():
         shas[path] = create_blob(db, data)
     if not shas and not deletes:
         return None
-    entries: List[Dict[str, Any]] = [
+    entries: list[dict[str, Any]] = [
         {"path": path, "mode": BLOB_MODE, "type": "blob", "sha": sha} for path, sha in shas.items()
     ]
     entries.extend({"path": path, "mode": BLOB_MODE, "type": "blob", "sha": None} for path in deletes)
 
-    last_error: Optional[GitDbError] = None
+    last_error: GitDbError | None = None
     for attempt in range(max(0, retries) + 1):
         head = db.resolve_ref(refresh=True)
         base_tree = client.get_json(f"/repos/{repo}/git/commits/{head}")["tree"]["sha"]
         tree = client.request(
             "POST", f"/repos/{repo}/git/trees", json={"base_tree": base_tree, "tree": entries}
         ).json()
-        body: Dict[str, Any] = {"message": message, "tree": tree["sha"], "parents": [head]}
+        body: dict[str, Any] = {"message": message, "tree": tree["sha"], "parents": [head]}
         commit = client.request("POST", f"/repos/{repo}/git/commits", json=body).json()
         try:
             client.request(
@@ -173,7 +174,7 @@ class RawFile:
     """An open streaming response for one media file."""
 
     status: int
-    headers: Dict[str, str]
+    headers: dict[str, str]
     response: requests.Response
 
     def iter_bytes(self) -> Iterator[bytes]:
@@ -188,9 +189,9 @@ def open_raw(
     repo: str,
     branch: str,
     path: str,
-    token: Optional[str],
+    token: str | None,
     *,
-    range_header: Optional[str] = None,
+    range_header: str | None = None,
     timeout: float = 60.0,
 ) -> RawFile:
     """Stream ``path`` from GitHub's raw host with the visitor's credentials.

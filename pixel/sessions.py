@@ -6,7 +6,6 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Dict, Optional
 
 from gitdb import GitDb
 
@@ -20,7 +19,7 @@ class Session:
     sid: str
     token: str = field(repr=False)
     login: str
-    avatar_url: Optional[str]
+    avatar_url: str | None
     db: GitDb = field(repr=False)
     access: Access
     created: float = field(default_factory=time.monotonic)
@@ -32,17 +31,17 @@ class SessionStore:
     def __init__(self, idle_seconds: int, max_seconds: int) -> None:
         self.idle_seconds = idle_seconds
         self.max_seconds = max_seconds
-        self._sessions: Dict[str, Session] = {}
+        self._sessions: dict[str, Session] = {}
         self._lock = threading.Lock()
 
-    def create(self, token: str, login: str, avatar_url: Optional[str], db: GitDb, access: Access) -> Session:
+    def create(self, token: str, login: str, avatar_url: str | None, db: GitDb, access: Access) -> Session:
         session = Session(secrets.token_urlsafe(32), token, login, avatar_url, db, access)
         with self._lock:
             self._expire()
             self._sessions[session.sid] = session
         return session
 
-    def get(self, sid: Optional[str]) -> Optional[Session]:
+    def get(self, sid: str | None) -> Session | None:
         if not sid:
             return None
         now = time.monotonic()
@@ -56,7 +55,7 @@ class SessionStore:
             session.last_seen = now
             return session
 
-    def drop(self, sid: Optional[str]) -> None:
+    def drop(self, sid: str | None) -> None:
         if not sid:
             return
         with self._lock:

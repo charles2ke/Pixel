@@ -15,7 +15,7 @@ import socket
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional, Tuple
+from typing import Any
 
 import uvicorn
 from fastapi import FastAPI, Request
@@ -28,17 +28,17 @@ ROLES = {"admin": 3, "write": 2, "read": 1}
 class Repo:
     private: bool = True
     branch: str = "main"
-    blobs: Dict[str, bytes] = field(default_factory=dict)
-    trees: Dict[str, Dict[str, str]] = field(default_factory=dict)
-    commits: Dict[str, Dict[str, Any]] = field(default_factory=dict)
-    heads: Dict[str, str] = field(default_factory=dict)
-    roles: Dict[str, str] = field(default_factory=dict)  # login -> role
+    blobs: dict[str, bytes] = field(default_factory=dict)
+    trees: dict[str, dict[str, str]] = field(default_factory=dict)
+    commits: dict[str, dict[str, Any]] = field(default_factory=dict)
+    heads: dict[str, str] = field(default_factory=dict)
+    roles: dict[str, str] = field(default_factory=dict)  # login -> role
 
 
 class FakeGitHub:
     def __init__(self) -> None:
-        self.repos: Dict[str, Repo] = {}
-        self.tokens: Dict[str, str] = {}  # token -> login
+        self.repos: dict[str, Repo] = {}
+        self.tokens: dict[str, str] = {}  # token -> login
         self.lock = threading.RLock()
         self.requests: list = []
         self._counter = 0
@@ -47,7 +47,7 @@ class FakeGitHub:
     def add_user(self, token: str, login: str) -> None:
         self.tokens[token] = login
 
-    def add_repo(self, name: str, *, private: bool = True, roles: Optional[Dict[str, str]] = None) -> Repo:
+    def add_repo(self, name: str, *, private: bool = True, roles: dict[str, str] | None = None) -> Repo:
         repo = Repo(private=private, roles=dict(roles or {}))
         empty = self._tree_sha({})
         repo.trees[empty] = {}
@@ -57,7 +57,7 @@ class FakeGitHub:
         self.repos[name] = repo
         return repo
 
-    def files(self, name: str) -> Dict[str, bytes]:
+    def files(self, name: str) -> dict[str, bytes]:
         repo = self.repos[name]
         tree = repo.trees[repo.commits[repo.heads[repo.branch]]["tree"]]
         return {path: repo.blobs[sha] for path, sha in tree.items()}
@@ -68,7 +68,7 @@ class FakeGitHub:
         return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
     @staticmethod
-    def _tree_sha(entries: Dict[str, str]) -> str:
+    def _tree_sha(entries: dict[str, str]) -> str:
         return hashlib.sha1(json.dumps(sorted(entries.items())).encode()).hexdigest()
 
     def _commit_sha(self, tree: str, parents: list) -> str:
@@ -76,14 +76,14 @@ class FakeGitHub:
         return hashlib.sha1(f"{tree}{parents}{self._counter}{time.time()}".encode()).hexdigest()
 
     # ----------------------------------------------------------------- auth
-    def login_for(self, request: Request) -> Optional[str]:
+    def login_for(self, request: Request) -> str | None:
         header = request.headers.get("authorization", "")
         for prefix in ("Bearer ", "token "):
             if header.startswith(prefix):
                 return self.tokens.get(header[len(prefix) :].strip(), "\0invalid")
         return None
 
-    def role(self, repo: Repo, login: Optional[str]) -> int:
+    def role(self, repo: Repo, login: str | None) -> int:
         if login is None:
             return 0
         return ROLES.get(repo.roles.get(login, ""), 0)
@@ -97,7 +97,7 @@ def build_app(state: FakeGitHub) -> FastAPI:
 
     def lookup(
         request: Request, owner: str, name: str, *, write: bool = False
-    ) -> Tuple[Optional[Repo], Optional[JSONResponse]]:
+    ) -> tuple[Repo | None, JSONResponse | None]:
         login = state.login_for(request)
         if login == "\0invalid":
             return None, err(401, "Bad credentials")
@@ -111,7 +111,7 @@ def build_app(state: FakeGitHub) -> FastAPI:
             return None, err(403 if login else 401, "Resource not accessible")
         return repo, None
 
-    def resolve(repo: Repo, ref: Optional[str]) -> Optional[str]:
+    def resolve(repo: Repo, ref: str | None) -> str | None:
         ref = ref or repo.branch
         if ref in repo.heads:
             return repo.heads[ref]
@@ -119,10 +119,10 @@ def build_app(state: FakeGitHub) -> FastAPI:
             return ref
         return None
 
-    def tree_of(repo: Repo, commit: str) -> Dict[str, str]:
+    def tree_of(repo: Repo, commit: str) -> dict[str, str]:
         return repo.trees[repo.commits[commit]["tree"]]
 
-    def new_commit(repo: Repo, tree: Dict[str, str], message: str, parent: str) -> str:
+    def new_commit(repo: Repo, tree: dict[str, str], message: str, parent: str) -> str:
         tree_sha = state._tree_sha(tree)
         repo.trees[tree_sha] = dict(tree)
         sha = state._commit_sha(tree_sha, [parent])
@@ -147,7 +147,7 @@ def build_app(state: FakeGitHub) -> FastAPI:
         if error:
             return error
         assert repo is not None
-        body: Dict[str, Any] = {
+        body: dict[str, Any] = {
             "full_name": f"{owner}/{name}",
             "private": repo.private,
             "visibility": "private" if repo.private else "public",
@@ -307,9 +307,9 @@ def build_app(state: FakeGitHub) -> FastAPI:
         entries.extend({"path": d, "type": "tree", "sha": "0" * 40, "mode": "040000"} for d in sorted(dirs))
         return JSONResponse({"sha": "tree", "tree": entries, "truncated": False})
 
-    def contents_listing(tree: Dict[str, str], path: str) -> Optional[list]:
+    def contents_listing(tree: dict[str, str], path: str) -> list | None:
         prefix = path.strip("/") + "/" if path.strip("/") else ""
-        seen: Dict[str, Dict[str, Any]] = {}
+        seen: dict[str, dict[str, Any]] = {}
         for item, sha in tree.items():
             if not item.startswith(prefix):
                 continue
@@ -325,9 +325,7 @@ def build_app(state: FakeGitHub) -> FastAPI:
         return list(seen.values()) if seen else None
 
     @app.get("/repos/{owner}/{name}/contents/{path:path}")
-    def get_contents(
-        request: Request, owner: str, name: str, path: str, ref: Optional[str] = None
-    ) -> Response:
+    def get_contents(request: Request, owner: str, name: str, path: str, ref: str | None = None) -> Response:
         repo, error = lookup(request, owner, name)
         if error:
             return error
@@ -458,7 +456,7 @@ def free_port() -> int:
 class ServerThread:
     """Run an ASGI app with uvicorn on a background thread."""
 
-    def __init__(self, app: Any, port: Optional[int] = None) -> None:
+    def __init__(self, app: Any, port: int | None = None) -> None:
         self.port = port or free_port()
         config = uvicorn.Config(app, host="127.0.0.1", port=self.port, log_level="warning", lifespan="on")
         self.server = uvicorn.Server(config)

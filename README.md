@@ -85,7 +85,7 @@ read visitors' IP addresses.
    and a fine-grained token with *Contents: read and write* on it only. Audit
    entries include visitor IP addresses and user agents; pixel logs a warning
    at startup if the audit repository is public.
-3. Install and run (Python 3.9+):
+3. Install and run (Python 3.11+):
 
    ```sh
    python -m venv .venv && . .venv/bin/activate
