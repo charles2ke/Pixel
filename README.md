@@ -53,7 +53,8 @@ collaborators with *Read* access. To share with everyone: make it public.
 * **Order:** *Oldest first* or *Newest first* by when each photo or video was
   taken, or *Recently added*. The choice is remembered in the browser. Items
   without a date taken (see [Supported files](#supported-files)) count from
-  when they were uploaded.
+  when they were uploaded. Camera dates without a time zone are treated as UTC
+  for sorting, so their order is the same for every viewer.
 * **Select:** tap or click photos (Shift-click selects a range, *Select all*
   everything) to download them as one ZIP file or, with write access, move them
   to another album or delete them. Esc leaves select mode.

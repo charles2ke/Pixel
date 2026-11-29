@@ -130,8 +130,7 @@ function formatTaken(value) {
   if (!value || value.endsWith("Z")) return formatDate(value);
   const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})/.exec(value);
   if (!match) return value;
-  const [year, month, day, hour, minute, second] = match.slice(1).map(Number);
-  return new Date(year, month - 1, day, hour, minute, second).toLocaleString();
+  return new Date(`${match[0]}Z`).toLocaleString(undefined, { timeZone: "UTC" });
 }
 
 const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
@@ -461,9 +460,11 @@ function savedSort() {
   }
 }
 
-// When a photo or video was taken, falling back on when it was uploaded.
+// Treat camera times without an offset as UTC for sorting, regardless of the viewer's time zone.
 function takenTime(item) {
-  return Date.parse(item.taken_at || "") || Date.parse(item.created_at || "") || 0;
+  const taken = item.taken_at || "";
+  const time = Date.parse(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(taken) ? `${taken}Z` : taken);
+  return Number.isNaN(time) ? Date.parse(item.created_at || "") || 0 : time;
 }
 
 function sortItems(items) {
@@ -1086,7 +1087,7 @@ async function uploadsIdle() {
   else toast(already === 1 ? "That file was already in the album" : `Those ${already} files were already in the album`);
   const albums = new Set([...counts.keys(), ...skipped.keys()]);
   const doneRows = [...albums].flatMap((albumId) => Array.from(uploadPanel(albumId).list.querySelectorAll("li.done")));
-  const current = state.view === "album" && state.album && counts.has(state.album.id) ? state.album.id : null;
+  const current = state.view === "album" && state.album && albums.has(state.album.id) ? state.album.id : null;
   if (current) {
     try {
       await showAlbum(current, true);
@@ -1335,6 +1336,7 @@ const zoom = {
   pan: null,
   press: null,
   tap: null,
+  pointerType: null,
   gesture: null, // the scale a Safari trackpad pinch started from
 };
 
@@ -1401,7 +1403,7 @@ function zoomCentered(scale) {
 }
 
 function resetZoom() {
-  Object.assign(zoom, { scale: 1, x: 0, y: 0, pinch: null, pan: null, press: null, tap: null, gesture: null });
+  Object.assign(zoom, { scale: 1, x: 0, y: 0, pinch: null, pan: null, press: null, tap: null, pointerType: null, gesture: null });
   zoom.pointers.clear();
   const image = zoomImage();
   if (image) applyZoom(image, false);
@@ -1425,6 +1427,8 @@ function startPinch(image) {
 function onZoomPointerDown(event) {
   const image = zoomImage();
   if (!image || event.target !== image || (event.pointerType === "mouse" && event.button !== 0)) return;
+  zoom.pointerType = event.pointerType;
+  if (event.pointerType === "mouse") zoom.tap = null;
   zoom.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
   try {
     image.setPointerCapture(event.pointerId);
@@ -1479,12 +1483,19 @@ function onZoomPointerUp(event) {
   const press = zoom.press;
   zoom.pan = zoom.press = null;
   applyZoom(image, true);
-  if (event.type !== "pointerup" || !press || press.moved || zoom.pointers.size) return;
+  if (event.type !== "pointerup" || event.pointerType === "mouse" || !press || press.moved || zoom.pointers.size) return;
   const tap = zoom.tap;
   if (tap && event.timeStamp - tap.time < 300 && Math.hypot(event.clientX - tap.x, event.clientY - tap.y) < 30) {
     zoom.tap = null;
     zoomAt(image, zoom.scale > 1 ? 1 : TAP_ZOOM, event.clientX, event.clientY);
   } else zoom.tap = { time: event.timeStamp, x: event.clientX, y: event.clientY };
+}
+
+function onZoomDoubleClick(event) {
+  const image = zoomImage();
+  const pointerType = event.pointerType || zoom.pointerType;
+  if (!image || event.target !== image || (pointerType && pointerType !== "mouse") || event.sourceCapabilities?.firesTouchEvents) return;
+  zoomAt(image, zoom.scale > 1 ? 1 : TAP_ZOOM, event.clientX, event.clientY);
 }
 
 function onZoomWheel(event) {
@@ -1520,6 +1531,7 @@ function setupZoom() {
   stage.addEventListener("pointermove", onZoomPointerMove);
   stage.addEventListener("pointerup", onZoomPointerUp);
   stage.addEventListener("pointercancel", onZoomPointerUp);
+  stage.addEventListener("dblclick", onZoomDoubleClick);
   stage.addEventListener("wheel", onZoomWheel, { passive: false });
   // Touch screens send gesture events too, alongside the pointers that already
   // zoom the photo, so only a computer without one listens to them.

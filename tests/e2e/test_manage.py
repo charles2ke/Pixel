@@ -636,6 +636,35 @@ def test_photos_sort_by_when_they_were_taken(stack: tuple[FakeGitHub, str], brow
     context.close()
 
 
+def test_camera_times_are_consistent_across_viewer_timezones(
+    stack: tuple[FakeGitHub, str], browser: Browser
+) -> None:
+    _, base = stack
+    owner, page = signed_in(browser, base)
+    album = make_album(page, "Time zones")
+    upload_photo(page, album, "without-offset.jpg", dated_photo(0, "2024:03:10 09:00:00"), 0)
+    upload_photo(page, album, "with-offset.jpg", dated_photo(1, "2024:03:10 10:00:00", "+02:00"), 1)
+    upload_photo(page, album, "gap-offset.jpg", dated_photo(2, "2024:03:10 02:30:00", "+01:00"), 2)
+    upload_photo(page, album, "gap-naive.jpg", dated_photo(3, "2024:03:10 02:30:00"), 3)
+
+    for zone in ("America/New_York", "Europe/Paris"):
+        context, viewer = signed_in(browser, base, locale="en-US", timezone_id=zone)
+        open_album(viewer, album, 4)
+        assert tile_titles(viewer) == ["gap-offset", "gap-naive", "with-offset", "without-offset"]
+        viewer.get_by_label("Sort photos and videos").select_option("newest")
+        assert tile_titles(viewer) == ["without-offset", "with-offset", "gap-naive", "gap-offset"]
+        for title in ("gap-offset", "gap-naive"):
+            viewer.locator(f'.tile[title="{title}"]').click()
+            viewer.locator("#lightbox-info-toggle").click()
+            expect(viewer.locator("#lightbox-info dd").first).to_have_text("3/10/2024, 2:30:00 AM")
+            viewer.keyboard.press("Escape")
+        assert viewer.evaluate(
+            "() => formatTaken('2024-03-10T02:30:00Z') === new Date('2024-03-10T02:30:00Z').toLocaleString()"
+        )
+        context.close()
+    owner.close()
+
+
 def test_photos_zoom_and_pan_with_a_mouse_and_keys(stack: tuple[FakeGitHub, str], browser: Browser) -> None:
     _, base = stack
     context, page = signed_in(browser, base, reduced_motion="reduce")
@@ -650,11 +679,26 @@ def test_photos_zoom_and_pan_with_a_mouse_and_keys(stack: tuple[FakeGitHub, str]
     x, y = box["x"] + box["width"] * 0.4, box["y"] + box["height"] * 0.45
 
     # A double click zooms in around the pointer: that spot of the photo stays under it.
-    page.mouse.dblclick(x, y)
+    page.mouse.dblclick(x, y, delay=400)
     expect(image).to_have_class(ZOOMED)
     expect(image).to_have_attribute("style", re.compile(r"scale\(2\.5\)"))
     assert photo_point(image, x, y) == pytest.approx([0.4, 0.45], abs=0.003)
     shot(page, "25-photo-zoomed")
+
+    page.mouse.dblclick(x, y, delay=400)
+    expect(image).not_to_have_class(ZOOMED)
+    page.mouse.dblclick(x, y)
+    expect(image).to_have_class(ZOOMED)
+
+    page.keyboard.press("0")
+    for _ in range(2):
+        image.dispatch_event(
+            "pointerdown", {"pointerId": 10, "pointerType": "pen", "clientX": x, "clientY": y}
+        )
+        image.dispatch_event("pointerup", {"pointerId": 10, "pointerType": "pen", "clientX": x, "clientY": y})
+    expect(image).to_have_attribute("style", re.compile(r"scale\(2\.5\)"))
+    image.dispatch_event("dblclick", {"clientX": x, "clientY": y})
+    expect(image).to_have_attribute("style", re.compile(r"scale\(2\.5\)"))
 
     # A drag pans the photo with the pointer instead of stepping to the next one.
     page.mouse.move(x, y)
@@ -897,4 +941,24 @@ def test_files_the_album_already_holds_are_not_uploaded_again(
     page.reload()
     expect(page.locator(".tile")).to_have_count(3)
     assert sorted(tile_titles(page)) == ["beach", "hills", "sunset"]
+    context.close()
+
+
+def test_duplicate_only_upload_refreshes_stale_album(stack: tuple[FakeGitHub, str], browser: Browser) -> None:
+    _, base = stack
+    context, page = signed_in(browser, base)
+    album = make_album(page, "Added elsewhere")
+    open_album(page, album, 0)
+    other, other_page = signed_in(browser, base)
+    upload_photo(other_page, album, "elsewhere.jpg", photo(0), 0)
+    expect(page.locator(".tile")).to_have_count(0)
+
+    page.locator("#upload-input").set_input_files(
+        [{"name": "copy.jpg", "mimeType": "image/jpeg", "buffer": photo(0)}]
+    )
+    expect(page.locator("#toast")).to_have_text("That file was already in the album")
+    expect(page.locator(".tile")).to_have_count(1)
+    assert tile_titles(page) == ["elsewhere"]
+    expect(page.locator("#upload-progress li")).to_have_count(0)
+    other.close()
     context.close()
