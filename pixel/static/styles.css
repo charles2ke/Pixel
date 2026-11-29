@@ -395,6 +395,31 @@ main.dragging {
 }
 
 /* --------------------------------------------------------------- media */
+.album-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+  margin: 1rem 0;
+}
+
+.album-toolbar p {
+  margin: 0;
+}
+
+.sort-select {
+  width: auto;
+  padding: 0.35rem 0.6rem;
+}
+
+.offscreen {
+  position: fixed;
+  top: 0;
+  left: -9999px;
+  opacity: 0;
+}
+
 .media-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
@@ -664,6 +689,7 @@ progress {
   min-height: 0;
   padding: 0 0 calc(0.75rem + var(--safe-bottom));
   touch-action: pan-y pinch-zoom;
+  overflow: hidden; /* a zoomed-in photo stays within the stage */
 }
 
 .stage img,
@@ -674,6 +700,28 @@ progress {
   object-fit: contain;
   border-radius: 6px;
   background: #000;
+}
+
+.stage img {
+  touch-action: none; /* pinches and drags zoom and pan the photo, not the page */
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: zoom-in;
+  transform-origin: 0 0;
+  transition: transform 0.18s ease-out;
+}
+
+.stage img.zoomed {
+  cursor: grab;
+  border-radius: 0;
+}
+
+.stage img.gesturing {
+  transition: none;
+}
+
+.stage img.zoomed.gesturing {
+  cursor: grabbing;
 }
 
 .stage.with-caption img,

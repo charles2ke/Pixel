@@ -12,10 +12,12 @@ Layout inside the data repository::
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import logging
 import re
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from typing import Any
 
 from gitdb import (
@@ -29,6 +31,7 @@ from gitdb import (
     validate_id,
 )
 
+from . import metadata
 from .config import Settings
 from .github import commit_files, create_blob, tree_blobs
 
@@ -67,6 +70,33 @@ _AVIF_BRANDS = {b"avif", b"avis"}
 #: GitDb maintains its album index with read-modify-write commits, so writes
 #: from this process are serialized to keep index updates from racing.
 WRITE_LOCK = threading.Lock()
+
+
+class _Slot:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.users = 0
+
+
+_SLOTS: dict[tuple[str, str], _Slot] = {}
+_SLOTS_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _same_content(folder: str, sha: str) -> Iterator[None]:
+    """Serialize uploads of the same bytes to the same folder, and only those."""
+    key = (folder, sha)
+    with _SLOTS_LOCK:
+        slot = _SLOTS.setdefault(key, _Slot())
+        slot.users += 1
+    try:
+        with slot.lock:
+            yield
+    finally:
+        with _SLOTS_LOCK:
+            slot.users -= 1
+            if not slot.users:
+                del _SLOTS[key]
 
 
 class StoreError(Exception):
@@ -289,6 +319,7 @@ def public_media(item: dict[str, Any]) -> dict[str, Any]:
         "mime": item.get("mime"),
         "size": item.get("size"),
         "has_thumb": bool(item.get("thumb")),
+        "taken_at": item.get("taken_at"),
         "uploaded_by": item.get("uploaded_by"),
         "created_at": item.get("_created_at"),
     }
@@ -402,6 +433,31 @@ def get_media(db: GitDb, media_id: str) -> dict[str, Any]:
     return item
 
 
+def blob_sha(data: bytes) -> str:
+    """Return the sha Git gives a blob holding ``data``, as listed in its trees."""
+    digest = hashlib.sha1(b"blob %d\x00" % len(data), usedforsecurity=False)
+    digest.update(data)
+    return digest.hexdigest()
+
+
+def _find_copy(db: GitDb, folder: str, album_id: str, sha: str) -> dict[str, Any] | None:
+    """Return the album's photo or video whose file is the blob ``sha``, if any."""
+    try:
+        listed = tree_blobs(db, folder)
+    except GitDbError as exc:
+        log.warning("could not look for copies in %s: %s", folder, exc)
+        return None
+    for path in sorted(path for path, found in listed.items() if found == sha):
+        try:
+            item = db.collection(MEDIA).get(validate_id(path.rsplit("/", 1)[-1].split(".", 1)[0]))
+        except (ValidationError, GitDbError):
+            continue
+        # Thumbnails, and files an interrupted change left behind, are no item's file.
+        if item and item.get("album") == album_id and item.get("path") == path:
+            return item
+    return None
+
+
 def add_media(
     db: GitDb,
     settings: Settings,
@@ -411,7 +467,12 @@ def add_media(
     data: bytes,
     thumb: bytes | None,
     actor: str,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], bool]:
+    """Add a photo or video to an album and return ``(item, created)``.
+
+    Bytes the album already holds are not stored again: the item holding them
+    is returned instead, with ``created`` false.
+    """
     album = get_album(db, album_id)
     if not data:
         raise StoreError("the file is empty")
@@ -426,39 +487,49 @@ def add_media(
             thumb = None
 
     name = clean_filename(filename)
-    media_id = new_id()
     folder = f"{settings.media_root}/{album['_id']}"
-    path = f"{folder}/{media_id}.{extension}"
-    thumb_path = f"{folder}/{media_id}.thumb.jpg" if thumb else None
-    files = {path: data}
-    if thumb and thumb_path:
-        files[thumb_path] = thumb
+    sha = blob_sha(data)
+    # Identical files sent at the same time wait here, so only the first is stored.
+    with _same_content(folder, sha):
+        existing = _find_copy(db, folder, album["_id"], sha)
+        if existing is not None:
+            return existing, False
 
-    document = {
-        "album": album["_id"],
-        "title": name.rsplit(".", 1)[0][:MAX_TITLE] or name,
-        "filename": name,
-        "kind": kind,
-        "mime": mime,
-        "size": len(data),
-        "path": path,
-        "thumb": thumb_path,
-        "thumb_mime": sniff(thumb) if thumb else None,
-        "uploaded_by": actor,
-    }
-    # Uploading the bytes needs no lock, so parallel uploads overlap here and
-    # only the short commit step below is serialized.
-    blobs = {target: create_blob(db, content) for target, content in files.items()}
-    with WRITE_LOCK:
-        album = get_album(db, album_id)  # it may have been deleted during the upload
-        commit_files(db, {}, message=f"pixel: upload {name} to {album.get('title', album_id)}", blobs=blobs)
-        db.collection(MEDIA).insert(document, id=media_id, message=f"pixel: add {kind} {media_id}")
-        if not album.get("cover"):
-            try:
-                db.collection(ALBUMS).update(album["_id"], {"cover": media_id})
-            except (ConflictError, NotFoundError):
-                pass
-    return {**document, "_id": media_id}
+        media_id = new_id()
+        path = f"{folder}/{media_id}.{extension}"
+        thumb_path = f"{folder}/{media_id}.thumb.jpg" if thumb else None
+        files = {path: data}
+        if thumb and thumb_path:
+            files[thumb_path] = thumb
+
+        document = {
+            "album": album["_id"],
+            "title": name.rsplit(".", 1)[0][:MAX_TITLE] or name,
+            "filename": name,
+            "kind": kind,
+            "mime": mime,
+            "size": len(data),
+            "path": path,
+            "thumb": thumb_path,
+            "thumb_mime": sniff(thumb) if thumb else None,
+            "taken_at": metadata.taken_at(data, mime),
+            "uploaded_by": actor,
+        }
+        # Uploading the bytes needs no lock, so parallel uploads overlap here and
+        # only the short commit step below is serialized.
+        blobs = {target: create_blob(db, content) for target, content in files.items()}
+        with WRITE_LOCK:
+            album = get_album(db, album_id)  # it may have been deleted during the upload
+            commit_files(
+                db, {}, message=f"pixel: upload {name} to {album.get('title', album_id)}", blobs=blobs
+            )
+            db.collection(MEDIA).insert(document, id=media_id, message=f"pixel: add {kind} {media_id}")
+            if not album.get("cover"):
+                try:
+                    db.collection(ALBUMS).update(album["_id"], {"cover": media_id})
+                except (ConflictError, NotFoundError):
+                    pass
+    return {**document, "_id": media_id}, True
 
 
 def update_media(db: GitDb, media_id: str, changes: dict[str, Any]) -> dict[str, Any]:

@@ -448,16 +448,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/albums/{album_id}/media", dependencies=[Depends(csrf)], status_code=201)
     def upload(
         request: Request,
+        response: Response,
         album_id: str,
         file: UploadFile = File(...),
         thumb: UploadFile | None = File(None),
     ) -> dict[str, Any]:
+        """Add a photo or video: 201 when stored, 200 when the album already holds its bytes."""
         who = require_write(request, viewer(request))
         data = read_limited(file, settings.max_upload_bytes)
         if data is None:
             raise HTTPException(413, "the file is too large")
         thumb_data = read_limited(thumb, store.MAX_THUMB_BYTES) if thumb is not None else None
-        item = store.add_media(
+        item, created = store.add_media(
             who.db,
             settings,
             album_id,
@@ -466,8 +468,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             thumb=thumb_data,
             actor=who.login or "",
         )
-        record(request, who, "upload", album=item["album"], media=item["_id"], size=item["size"])
-        return store.public_media(item)
+        if created:
+            record(request, who, "upload", album=item["album"], media=item["_id"], size=item["size"])
+        else:
+            response.status_code = 200
+        return {**store.public_media(item), "duplicate": not created}
 
     @app.delete("/api/media/{media_id}", dependencies=[Depends(csrf)])
     def remove_media(request: Request, media_id: str) -> dict[str, bool]:

@@ -19,12 +19,21 @@ const state = {
   info: false,
   playing: false,
   pushedViewer: false,
+  sort: "oldest", // see SORTS
 };
 
 const BULK_CHUNK = 100; // ids per move or delete request
 const UPLOAD_CONCURRENCY = 3;
 const SLIDE_MS = 4000;
 const AUDIT_PAGE = 100;
+const MAX_ZOOM = 8;
+const TAP_ZOOM = 2.5; // a double tap or double click zooms this far in
+const SORT_KEY = "pixel-sort";
+const SORTS = [
+  ["oldest", "Oldest first"],
+  ["newest", "Newest first"],
+  ["added", "Recently added"],
+];
 const AUDIT_EVENTS = [
   "visit",
   "sign_in",
@@ -114,6 +123,18 @@ function formatDate(value) {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
 }
+
+// Cameras record their own clock time, often with no time zone: show it as it
+// was, not converted to the viewer's time zone. Videos record UTC instead.
+function formatTaken(value) {
+  if (!value || value.endsWith("Z")) return formatDate(value);
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})/.exec(value);
+  if (!match) return value;
+  const [year, month, day, hour, minute, second] = match.slice(1).map(Number);
+  return new Date(year, month - 1, day, hour, minute, second).toLocaleString();
+}
+
+const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
 
 function plural(count, word) {
   return `${count} ${word}${count === 1 ? "" : "s"}`;
@@ -334,7 +355,7 @@ async function showAlbum(id, quiet = false) {
   if (ticket !== routeTicket) return;
   const viewing = $("#lightbox").hidden ? null : state.items[state.index];
   state.album = album;
-  state.items = album.items;
+  state.items = sortItems(album.items);
   state.anchor = -1;
   const present = new Set(album.items.map((item) => item.id));
   for (const selected of [...state.selected]) if (!present.has(selected)) state.selected.delete(selected);
@@ -381,7 +402,18 @@ function renderAlbum() {
   );
   const content = items.length
     ? [
-        el("p", { class: "muted small", text: plural(items.length, "item") }),
+        el(
+          "div",
+          { class: "album-toolbar" },
+          el("p", { class: "muted small", text: plural(items.length, "item") }),
+          items.length > 1
+            ? el(
+                "select",
+                { id: "sort-select", class: "sort-select", "aria-label": "Sort photos and videos", onchange: (event) => setSort(event.target.value) },
+                SORTS.map(([value, label]) => el("option", { value, selected: value === state.sort, text: label })),
+              )
+            : null,
+        ),
         el("div", { id: "media-grid", class: "media-grid" }, items.map((item, index) => tile(item, index))),
         selectionBar(canWrite),
       ]
@@ -404,19 +436,57 @@ function renderAlbum() {
 
 function albumMenu(album, canWrite) {
   const entries = [
+    el("button", { class: "menu-item", type: "button", onclick: () => shareLink(album.title, albumHash(album.id)), text: "🔗 Share link" }),
     state.items.length
       ? el("a", { class: "menu-item", href: `/api/albums/${encodeURIComponent(album.id)}/download`, download: "", text: "⬇ Download all (ZIP)" })
       : null,
     canWrite ? el("button", { class: "menu-item", type: "button", onclick: () => openAlbumDialog(album), text: "✎ Edit album" }) : null,
     canWrite ? el("button", { class: "menu-item danger", type: "button", onclick: () => deleteAlbum(album), text: "🗑 Delete album" }) : null,
   ].filter(Boolean);
-  if (!entries.length) return null;
   return el(
     "details",
     { id: "album-menu", class: "menu" },
     el("summary", { class: "button ghost", "aria-label": "More album actions", title: "More album actions", text: "⋯" }),
     el("div", { class: "menu-list" }, entries),
   );
+}
+
+// ------------------------------------------------------------------ sorting
+function savedSort() {
+  try {
+    const saved = localStorage.getItem(SORT_KEY);
+    return SORTS.some(([value]) => value === saved) ? saved : "oldest";
+  } catch (_) {
+    return "oldest"; // storage can be off limits, as in some private windows
+  }
+}
+
+// When a photo or video was taken, falling back on when it was uploaded.
+function takenTime(item) {
+  return Date.parse(item.taken_at || "") || Date.parse(item.created_at || "") || 0;
+}
+
+function sortItems(items) {
+  const byId = (a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0); // ids follow the upload order
+  const sorted = [...items];
+  if (state.sort === "added") return sorted.sort((a, b) => byId(b, a));
+  const direction = state.sort === "newest" ? -1 : 1;
+  return sorted.sort((a, b) => direction * (takenTime(a) - takenTime(b) || byId(a, b)));
+}
+
+function setSort(value) {
+  if (!SORTS.some(([key]) => key === value)) return;
+  state.sort = value;
+  try {
+    localStorage.setItem(SORT_KEY, value);
+  } catch (_) {
+    // the order then lasts until the page is reloaded
+  }
+  if (state.view !== "album") return;
+  state.items = sortItems(state.items);
+  state.anchor = -1;
+  renderAlbum();
+  $("#sort-select").focus();
 }
 
 function closeMenus(event) {
@@ -840,6 +910,7 @@ const uploadQueue = [];
 const uploadPanels = new Map();
 const uploadTasks = new WeakMap();
 const uploadedSince = new Map();
+const skippedSince = new Map(); // files the album already held
 const activeUploadTasks = new Set();
 let uploadsActive = 0;
 let uploadSessionVersion = 0;
@@ -859,6 +930,7 @@ function clearUploadState() {
   for (const panel of uploadPanels.values()) panel.section.remove();
   uploadPanels.clear();
   uploadedSince.clear();
+  skippedSince.clear();
 }
 
 function uploadPanel(albumId) {
@@ -926,16 +998,19 @@ async function runUpload(task) {
     const thumb = await makeThumb(file);
     if (!isCurrentUploadTask(task)) return;
     status.textContent = "Uploading…";
-    await send(albumId, file, thumb, (fraction) => {
+    const saved = await send(albumId, file, thumb, (fraction) => {
       if (!isCurrentUploadTask(task)) return;
       bar.value = fraction;
       if (fraction >= 1) status.textContent = "Saving to GitHub…";
     }, task);
     if (!isCurrentUploadTask(task)) return;
     bar.value = 1;
-    status.textContent = "Saved to GitHub ✓";
     row.classList.add("done");
-    uploadedSince.set(albumId, (uploadedSince.get(albumId) || 0) + 1);
+    const duplicate = !!(saved && saved.duplicate);
+    row.classList.toggle("duplicate", duplicate);
+    status.textContent = duplicate ? "Already in this album ✓" : "Saved to GitHub ✓";
+    const counts = duplicate ? skippedSince : uploadedSince;
+    counts.set(albumId, (counts.get(albumId) || 0) + 1);
   } catch (error) {
     if (isCurrentUploadTask(task)) failUpload(task, error.message, !FINAL_UPLOAD_ERRORS.includes(error.status));
   } finally {
@@ -999,11 +1074,18 @@ function updateUploadSummary(albumId) {
 
 async function uploadsIdle() {
   const counts = new Map(uploadedSince);
+  const skipped = new Map(skippedSince);
   uploadedSince.clear();
-  const total = [...counts.values()].reduce((sum, count) => sum + count, 0);
-  if (!total) return;
-  toast(`${plural(total, "file")} uploaded`);
-  const doneRows = [...counts.keys()].flatMap((albumId) => Array.from(uploadPanel(albumId).list.querySelectorAll("li.done")));
+  skippedSince.clear();
+  const sum = (map) => [...map.values()].reduce((total, count) => total + count, 0);
+  const total = sum(counts);
+  const already = sum(skipped);
+  if (!total && !already) return;
+  if (!already) toast(`${plural(total, "file")} uploaded`);
+  else if (total) toast(`${plural(total, "file")} uploaded, ${already} already in the album`);
+  else toast(already === 1 ? "That file was already in the album" : `Those ${already} files were already in the album`);
+  const albums = new Set([...counts.keys(), ...skipped.keys()]);
+  const doneRows = [...albums].flatMap((albumId) => Array.from(uploadPanel(albumId).list.querySelectorAll("li.done")));
   const current = state.view === "album" && state.album && counts.has(state.album.id) ? state.album.id : null;
   if (current) {
     try {
@@ -1086,6 +1168,7 @@ function openLightbox(index, push = true) {
 
 function closeLightbox(fromRoute = false) {
   stopSlideshow();
+  resetZoom();
   const stage = $("#lightbox-stage");
   stage.querySelectorAll("video").forEach((video) => video.pause());
   stage.replaceChildren();
@@ -1139,6 +1222,7 @@ function renderLightbox() {
   if (!item) return closeLightbox();
   clearTimeout(slideTimer);
   infoEditing = null;
+  resetZoom();
   const id = encodeURIComponent(item.id);
   const stage = $("#lightbox-stage");
   stage.querySelectorAll("video").forEach((video) => video.pause());
@@ -1196,6 +1280,7 @@ function renderViewerText() {
   const download = $("#lightbox-download");
   download.href = `/api/media/${id}/download`;
   download.setAttribute("download", item.filename || "");
+  $("#lightbox-share").setAttribute("aria-label", `Share a link to this ${item.kind === "video" ? "video" : "photo"}`);
   $("#lightbox-delete").hidden = !access().can_write;
   const multiple = state.items.length > 1;
   $("#lightbox-prev").hidden = !multiple;
@@ -1219,16 +1304,260 @@ async function deleteCurrent() {
   }
 }
 
+// A swipe steps through the album, unless the photo is zoomed in when it
+// starts (a drag then pans it) or a second finger joins in (a pinch).
 function setupSwipe() {
   const stage = $("#lightbox-stage");
   let startX = null;
-  stage.addEventListener("pointerdown", (event) => (startX = event.pointerType === "mouse" ? null : event.clientX));
+  stage.addEventListener("pointerdown", (event) => {
+    startX = event.pointerType !== "mouse" && event.isPrimary && zoom.scale === 1 ? event.clientX : null;
+  });
   stage.addEventListener("pointerup", (event) => {
-    if (startX === null) return;
+    if (startX === null || !event.isPrimary) return;
     const delta = event.clientX - startX;
     startX = null;
     if (Math.abs(delta) > 60) step(delta < 0 ? 1 : -1);
   });
+  stage.addEventListener("pointercancel", () => (startX = null));
+}
+
+// ------------------------------------------------------------------- zoom
+// Photos zoom with a double tap or double click, a pinch, ctrl + wheel (which
+// is how browsers report a trackpad pinch) and the + - 0 keys. Once zoomed in,
+// a drag or the wheel pans. The zoom lives in a CSS transform on the image.
+const zoom = { scale: 1, x: 0, y: 0, pointers: new Map(), pinch: null, pan: null, press: null, tap: null };
+
+function zoomImage() {
+  return $("#lightbox").hidden ? null : $("#lightbox-stage").querySelector("img");
+}
+
+// The image's box without the zoom transform, and the stage it must cover.
+function zoomBase(image) {
+  const stage = image.parentElement;
+  const rect = stage.getBoundingClientRect();
+  return {
+    left: rect.left + image.offsetLeft - stage.offsetLeft,
+    top: rect.top + image.offsetTop - stage.offsetTop,
+    width: image.offsetWidth,
+    height: image.offsetHeight,
+    stage: rect,
+  };
+}
+
+function applyZoom(image, animate) {
+  image.classList.toggle("zoomed", zoom.scale > 1);
+  image.classList.toggle("gesturing", !animate);
+  image.style.transform = zoom.scale > 1 ? `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.scale})` : "";
+}
+
+// Keeps a zoomed photo covering the stage where it is larger than the stage,
+// and inside the stage where it is smaller.
+function clampZoom(image, base = zoomBase(image)) {
+  if (zoom.scale <= 1) {
+    zoom.scale = 1;
+    zoom.x = zoom.y = 0;
+    return;
+  }
+  const fit = (offset, start, end, origin, size) => {
+    const first = start - origin;
+    const last = end - origin - size * zoom.scale;
+    return clamp(offset, Math.min(first, last), Math.max(first, last));
+  };
+  zoom.x = fit(zoom.x, base.stage.left, base.stage.right, base.left, base.width);
+  zoom.y = fit(zoom.y, base.stage.top, base.stage.bottom, base.top, base.height);
+}
+
+// Zooms to `scale`, keeping the part of the photo under (x, y) where it is.
+function zoomAt(image, scale, x, y, animate = true) {
+  const base = zoomBase(image);
+  const u = (x - base.left - zoom.x) / zoom.scale;
+  const v = (y - base.top - zoom.y) / zoom.scale;
+  const target = clamp(scale, 1, MAX_ZOOM);
+  zoom.scale = target < 1.02 ? 1 : target;
+  zoom.x = x - base.left - u * zoom.scale;
+  zoom.y = y - base.top - v * zoom.scale;
+  clampZoom(image, base);
+  applyZoom(image, animate);
+  if (zoom.scale > 1) stopSlideshow();
+}
+
+// Zooms around the middle of the stage, for the keyboard.
+function zoomCentered(scale) {
+  const image = zoomImage();
+  if (!image) return;
+  const { stage } = zoomBase(image);
+  zoomAt(image, scale, (stage.left + stage.right) / 2, (stage.top + stage.bottom) / 2);
+}
+
+function resetZoom() {
+  Object.assign(zoom, { scale: 1, x: 0, y: 0, pinch: null, pan: null, press: null, tap: null });
+  zoom.pointers.clear();
+  const image = zoomImage();
+  if (image) applyZoom(image, false);
+}
+
+function startPinch(image) {
+  const [a, b] = [...zoom.pointers.values()];
+  const base = zoomBase(image);
+  const middle = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+  zoom.pinch = {
+    distance: Math.hypot(a.x - b.x, a.y - b.y) || 1,
+    scale: zoom.scale,
+    // The point of the unzoomed photo between the fingers, which stays between them.
+    u: (middle.x - base.left - zoom.x) / zoom.scale,
+    v: (middle.y - base.top - zoom.y) / zoom.scale,
+  };
+  zoom.pan = zoom.press = null;
+  stopSlideshow();
+}
+
+function onZoomPointerDown(event) {
+  const image = zoomImage();
+  if (!image || event.target !== image || (event.pointerType === "mouse" && event.button !== 0)) return;
+  zoom.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+  try {
+    image.setPointerCapture(event.pointerId);
+  } catch (_) {
+    // nothing to capture, as with synthetic pointers
+  }
+  if (zoom.pointers.size === 2) startPinch(image);
+  else if (zoom.pointers.size === 1) {
+    zoom.press = { x: event.clientX, y: event.clientY, moved: false };
+    zoom.pan = zoom.scale > 1 ? { x: event.clientX - zoom.x, y: event.clientY - zoom.y } : null;
+  }
+}
+
+function onZoomPointerMove(event) {
+  const image = zoomImage();
+  if (!image || !zoom.pointers.has(event.pointerId)) return;
+  zoom.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+  if (zoom.press && Math.hypot(event.clientX - zoom.press.x, event.clientY - zoom.press.y) > 10) zoom.press.moved = true;
+  if (zoom.pinch && zoom.pointers.size >= 2) {
+    const [a, b] = [...zoom.pointers.values()];
+    const base = zoomBase(image);
+    zoom.scale = clamp((zoom.pinch.scale * Math.hypot(a.x - b.x, a.y - b.y)) / zoom.pinch.distance, 1, MAX_ZOOM);
+    zoom.x = (a.x + b.x) / 2 - base.left - zoom.pinch.u * zoom.scale;
+    zoom.y = (a.y + b.y) / 2 - base.top - zoom.pinch.v * zoom.scale;
+    clampZoom(image, base);
+    applyZoom(image, false);
+  } else if (zoom.pan) {
+    zoom.x = event.clientX - zoom.pan.x;
+    zoom.y = event.clientY - zoom.pan.y;
+    clampZoom(image);
+    applyZoom(image, false);
+  }
+}
+
+function onZoomPointerUp(event) {
+  if (!zoom.pointers.delete(event.pointerId)) return;
+  const image = zoomImage();
+  if (!image) return;
+  if (zoom.pinch) {
+    if (zoom.pointers.size >= 2) return;
+    zoom.pinch = null;
+    if (zoom.scale < 1.02) {
+      zoom.scale = 1;
+      zoom.x = zoom.y = 0;
+    }
+    // The finger still down carries on as a pan.
+    const [rest] = zoom.pointers.values();
+    zoom.pan = rest && zoom.scale > 1 ? { x: rest.x - zoom.x, y: rest.y - zoom.y } : null;
+    applyZoom(image, !rest);
+    return;
+  }
+  const press = zoom.press;
+  zoom.pan = zoom.press = null;
+  applyZoom(image, true);
+  if (event.type !== "pointerup" || !press || press.moved || zoom.pointers.size) return;
+  const tap = zoom.tap;
+  if (tap && event.timeStamp - tap.time < 300 && Math.hypot(event.clientX - tap.x, event.clientY - tap.y) < 30) {
+    zoom.tap = null;
+    zoomAt(image, zoom.scale > 1 ? 1 : TAP_ZOOM, event.clientX, event.clientY);
+  } else zoom.tap = { time: event.timeStamp, x: event.clientX, y: event.clientY };
+}
+
+function onZoomWheel(event) {
+  const image = zoomImage();
+  if (!image) return;
+  const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1; // lines, pages, pixels
+  if (event.ctrlKey) {
+    event.preventDefault();
+    zoomAt(image, zoom.scale * Math.exp(-clamp(event.deltaY * unit, -25, 25) * 0.01), event.clientX, event.clientY, false);
+  } else if (zoom.scale > 1) {
+    event.preventDefault();
+    zoom.x -= event.deltaX * unit;
+    zoom.y -= event.deltaY * unit;
+    clampZoom(image);
+    applyZoom(image, false);
+  }
+}
+
+function setupZoom() {
+  const stage = $("#lightbox-stage");
+  stage.addEventListener("pointerdown", onZoomPointerDown);
+  stage.addEventListener("pointermove", onZoomPointerMove);
+  stage.addEventListener("pointerup", onZoomPointerUp);
+  stage.addEventListener("pointercancel", onZoomPointerUp);
+  stage.addEventListener("wheel", onZoomWheel, { passive: false });
+  stage.addEventListener("dragstart", (event) => event.target.tagName === "IMG" && event.preventDefault());
+  // A resized window or an opened details panel changes the room the photo has.
+  new ResizeObserver(() => {
+    const image = zoomImage();
+    if (image && zoom.scale > 1) {
+      clampZoom(image);
+      applyZoom(image, false);
+    }
+  }).observe(stage);
+}
+
+// ------------------------------------------------------------------ sharing
+// Phones and tablets open the share sheet; elsewhere the link is copied.
+async function shareLink(title, hash) {
+  const url = new URL(hash, location.href).href;
+  if (navigator.share && matchMedia("(pointer: coarse)").matches) {
+    try {
+      await navigator.share({ title, url });
+      return;
+    } catch (error) {
+      if (error && error.name === "AbortError") return; // the visitor closed the share sheet
+    }
+  }
+  if (!(await copyText(url))) {
+    toast(`Could not copy the link: ${url}`, "error");
+    return;
+  }
+  const session = state.session || {};
+  toast(access().private ? `Link copied — only people with access to ${session.repo} can open it` : "Link copied");
+}
+
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (_) {
+    // try the older way below
+  }
+  const focused = document.activeElement;
+  const field = el("textarea", { class: "offscreen", readonly: true, "aria-hidden": "true", tabindex: "-1" });
+  field.value = text;
+  document.body.append(field);
+  field.select();
+  let copied = false;
+  try {
+    copied = document.execCommand("copy");
+  } catch (_) {
+    copied = false;
+  }
+  field.remove();
+  if (focused && focused.focus) focused.focus({ preventScroll: true });
+  return copied;
+}
+
+function shareCurrent() {
+  const item = state.items[state.index];
+  if (item && state.album) shareLink(item.title, mediaHash(state.album.id, item.id));
 }
 
 // ------------------------------------------------------------- info panel
@@ -1257,6 +1586,7 @@ function renderInfo() {
   const canWrite = access().can_write;
   const isCover = !!state.album && state.album.cover === item.id;
   const facts = [
+    ["Taken", formatTaken(item.taken_at)],
     ["File", item.filename],
     ["Type", item.mime || item.kind],
     ["Size", formatBytes(item.size)],
@@ -1666,6 +1996,9 @@ function onKeydown(event) {
     else if (event.key === "ArrowLeft") step(-1);
     else if (event.key === "ArrowRight") step(1);
     else if (event.key === "i" || event.key === "I") toggleInfo();
+    else if (event.key === "+" || event.key === "=") zoomCentered(zoom.scale * 1.5);
+    else if (event.key === "-") zoomCentered(zoom.scale / 1.5);
+    else if (event.key === "0") zoomCentered(1);
     return;
   }
   if (event.key === "Escape" && state.selecting && !isTyping(event.target)) setSelecting(false);
@@ -1683,6 +2016,7 @@ function bind() {
   $("#lightbox-prev").addEventListener("click", () => step(-1));
   $("#lightbox-next").addEventListener("click", () => step(1));
   $("#lightbox-delete").addEventListener("click", deleteCurrent);
+  $("#lightbox-share").addEventListener("click", shareCurrent);
   $("#lightbox-play").addEventListener("click", toggleSlideshow);
   $("#lightbox-info-toggle").addEventListener("click", toggleInfo);
   document.addEventListener("keydown", onKeydown);
@@ -1695,10 +2029,12 @@ function bind() {
   window.addEventListener("popstate", onNavigate);
   window.addEventListener("beforeunload", warnUploads);
   setupSwipe();
+  setupZoom();
   setupInstall();
 }
 
 async function boot() {
+  state.sort = savedSort();
   bind();
   try {
     await loadSession(true);

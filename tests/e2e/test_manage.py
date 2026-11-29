@@ -1,6 +1,7 @@
 """End-to-end tests for organising an album: editing, captions, covers, links
 to a photo, selecting, moving, ZIP downloads, slideshows, pasted and retried
-uploads, and filtering the visitor log.
+uploads, filtering the visitor log, sorting by when photos were taken,
+zooming, sharing links and files the album already holds.
 
 Screenshots continue the numbering of ``test_ui.py``.
 """
@@ -10,7 +11,7 @@ from __future__ import annotations
 import io
 import re
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -18,7 +19,7 @@ from PIL import Image
 
 pytest.importorskip("playwright")
 
-from playwright.sync_api import Browser, BrowserContext, Page, Route, expect  # noqa: E402
+from playwright.sync_api import Browser, BrowserContext, Locator, Page, Route, expect  # noqa: E402
 
 from pixel.app import create_app  # noqa: E402
 from pixel.config import Settings  # noqa: E402
@@ -83,6 +84,19 @@ def signed_in(
     return context, page
 
 
+def upload_photo(page: Page, album: str, name: str, data: bytes, seed: int) -> None:
+    """Upload a JPEG through the API, with the thumbnail of ``photo(seed)``."""
+    upload = page.request.post(
+        f"/api/albums/{album}/media",
+        multipart={
+            "file": {"name": name, "mimeType": "image/jpeg", "buffer": data},
+            "thumb": {"name": "thumb.jpg", "mimeType": "image/jpeg", "buffer": thumbnail(seed)},
+        },
+        headers=CSRF,
+    )
+    assert upload.status == 201, upload.text()
+
+
 def make_album(page: Page, title: str, photos: int = 0) -> str:
     """Create an album holding ``photos`` JPEGs through the API; returns its id."""
     response = page.request.post("/api/albums", data={"title": title}, headers=CSRF)
@@ -90,16 +104,44 @@ def make_album(page: Page, title: str, photos: int = 0) -> str:
     album = response.json()["id"]
     stem = title.lower().replace(" ", "-")
     for seed in range(photos):
-        upload = page.request.post(
-            f"/api/albums/{album}/media",
-            multipart={
-                "file": {"name": f"{stem}-{seed}.jpg", "mimeType": "image/jpeg", "buffer": photo(seed)},
-                "thumb": {"name": "thumb.jpg", "mimeType": "image/jpeg", "buffer": thumbnail(seed)},
-            },
-            headers=CSRF,
-        )
-        assert upload.status == 201, upload.text()
+        upload_photo(page, album, f"{stem}-{seed}.jpg", photo(seed), seed)
     return album
+
+
+def dated_photo(seed: int, taken: str, offset: str | None = None) -> bytes:
+    """``photo(seed)`` with EXIF saying when it was taken, as a camera writes it."""
+    exif = Image.Exif()
+    camera = exif.get_ifd(0x8769)
+    camera[0x9003] = taken  # DateTimeOriginal
+    if offset:
+        camera[0x9011] = offset  # OffsetTimeOriginal
+    buffer = io.BytesIO()
+    Image.open(io.BytesIO(photo(seed))).save(buffer, "JPEG", quality=88, exif=exif.tobytes())
+    return buffer.getvalue()
+
+
+def tile_titles(page: Page) -> list[str]:
+    return page.locator(".tile").evaluate_all("(tiles) => tiles.map((tile) => tile.title)")
+
+
+def photo_point(image: Locator, x: float, y: float) -> list[float]:
+    """The spot of the photo under the page point x, y, as fractions of its width and height."""
+    return image.evaluate(
+        "(image, [x, y]) => { const box = image.getBoundingClientRect();"
+        " return [(x - box.left) / box.width, (y - box.top) / box.height]; }",
+        [x, y],
+    )
+
+
+def touchscreen(page: Page) -> Callable[..., None]:
+    """Multi-touch through the DevTools protocol: ``send("touchStart", (x, y), (x, y))``."""
+    session = page.context.new_cdp_session(page)
+
+    def send(kind: str, *points: tuple[float, float]) -> None:
+        touches = [{"x": x, "y": y, "id": finger} for finger, (x, y) in enumerate(points)]
+        session.send("Input.dispatchTouchEvent", {"type": kind, "touchPoints": touches})
+
+    return send
 
 
 def open_album(page: Page, album: str, count: int) -> list[str]:
@@ -436,7 +478,7 @@ def test_viewer_can_select_and_download_but_not_change(
     context, page = signed_in(browser, base, FRIEND)
     open_album(page, album, 2)
     page.locator("#album-menu summary").click()
-    expect(page.locator("#album-menu .menu-item")).to_have_text(["⬇ Download all (ZIP)"])
+    expect(page.locator("#album-menu .menu-item")).to_have_text(["🔗 Share link", "⬇ Download all (ZIP)"])
     page.keyboard.press("Escape")
     expect(page.locator("#album-menu")).not_to_have_attribute("open", "")
 
@@ -524,4 +566,306 @@ def test_visitor_log_filters_and_loads_older_events(stack: tuple[FakeGitHub, str
     expect(page.get_by_label("Event")).to_have_value("")
     expect(page.get_by_role("button", name="Clear")).to_have_count(0)
     expect(rows).to_have_count(100)
+    context.close()
+
+
+ZOOMED = re.compile(r"\bzoomed\b")
+
+
+def test_photos_sort_by_when_they_were_taken(stack: tuple[FakeGitHub, str], browser: Browser) -> None:
+    _, base = stack
+    # A viewer far from where the photos were taken still sees the camera's time.
+    context, page = signed_in(browser, base, locale="en-US", timezone_id="America/New_York")
+    album = make_album(page, "Holidays by date")
+    upload_photo(page, album, "harbour.jpg", dated_photo(0, "2023:08:20 07:15:00", "+01:00"), 0)
+    upload_photo(page, album, "mountains.jpg", dated_photo(1, "2021:05:01 09:30:00"), 1)
+    upload_photo(page, album, "lake.jpg", dated_photo(2, "2022:12:24 16:45:00"), 2)
+    upload_photo(page, album, "screenshot.jpg", photo(3), 3)  # no date: it counts from its upload
+
+    open_album(page, album, 4)
+    order = page.get_by_label("Sort photos and videos")
+    expect(order).to_have_value("oldest")
+    assert tile_titles(page) == ["mountains", "lake", "harbour", "screenshot"]
+    order.select_option(label="Newest first")
+    assert tile_titles(page) == ["screenshot", "harbour", "lake", "mountains"]
+    expect(order).to_be_focused()
+
+    page.reload()
+    expect(page.locator(".tile")).to_have_count(4)
+    expect(order).to_have_value("newest")
+    assert tile_titles(page) == ["screenshot", "harbour", "lake", "mountains"]
+    shot(page, "23-sorted-newest-first")
+    order.select_option(label="Recently added")
+    assert tile_titles(page) == ["screenshot", "lake", "mountains", "harbour"]
+    order.select_option(label="Oldest first")
+    assert tile_titles(page) == ["mountains", "lake", "harbour", "screenshot"]
+
+    # The viewer steps through the photos in the same order.
+    page.locator(".tile").nth(2).click()
+    caption = page.locator("#lightbox-caption")
+    expect(caption).to_contain_text("harbour · ")
+    expect(caption).to_contain_text("3/4")
+    page.locator("#lightbox-info-toggle").click()
+    expect(page.locator("#lightbox-info dt").first).to_have_text("Taken")
+    taken = page.evaluate("() => new Date(2023, 7, 20, 7, 15, 0).toLocaleString()")
+    expect(page.locator("#lightbox-info dd").first).to_have_text(taken)
+    wait_for_photo(page)
+    shot(page, "24-photo-taken-date")
+    page.keyboard.press("ArrowRight")
+    expect(caption).to_contain_text("screenshot · ")
+    expect(page.locator("#lightbox-info dt").first).to_have_text("File")
+    page.keyboard.press("ArrowRight")
+    expect(caption).to_contain_text("mountains · ")
+    expect(caption).to_contain_text("1/4")
+    context.close()
+
+
+def test_photos_zoom_and_pan_with_a_mouse_and_keys(stack: tuple[FakeGitHub, str], browser: Browser) -> None:
+    _, base = stack
+    context, page = signed_in(browser, base, reduced_motion="reduce")
+    album = make_album(page, "Details", photos=2)
+    open_album(page, album, 2)
+    page.locator(".tile").first.click()
+    wait_for_photo(page)
+    image = page.locator("#lightbox-stage img")
+    caption = page.locator("#lightbox-caption")
+    box = image.bounding_box()
+    assert box
+    x, y = box["x"] + box["width"] * 0.4, box["y"] + box["height"] * 0.45
+
+    # A double click zooms in around the pointer: that spot of the photo stays under it.
+    page.mouse.dblclick(x, y)
+    expect(image).to_have_class(ZOOMED)
+    expect(image).to_have_attribute("style", re.compile(r"scale\(2\.5\)"))
+    assert photo_point(image, x, y) == pytest.approx([0.4, 0.45], abs=0.003)
+    shot(page, "25-photo-zoomed")
+
+    # A drag pans the photo with the pointer instead of stepping to the next one.
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x - 150, y - 80, steps=5)
+    page.mouse.up()
+    assert photo_point(image, x - 150, y - 80) == pytest.approx([0.4, 0.45], abs=0.003)
+    expect(caption).to_contain_text("1/2")
+
+    # The wheel pans too, but the zoomed photo always covers the stage.
+    page.mouse.wheel(-5000, -5000)
+    page.wait_for_function(
+        """() => {
+          const photo = document.querySelector('#lightbox-stage img').getBoundingClientRect();
+          const stage = document.querySelector('#lightbox-stage').getBoundingClientRect();
+          return Math.abs(photo.left - stage.left) < 1 && Math.abs(photo.top - stage.top) < 1;
+        }"""
+    )
+
+    page.keyboard.press("0")
+    expect(image).not_to_have_class(ZOOMED)
+    expect(image).not_to_have_attribute("style", re.compile("scale"))
+    page.keyboard.press("+")
+    expect(image).to_have_attribute("style", re.compile(r"scale\(1\.5\)"))
+    page.keyboard.press("=")
+    expect(image).to_have_attribute("style", re.compile(r"scale\(2\.25\)"))
+    page.keyboard.press("-")
+    expect(image).to_have_attribute("style", re.compile(r"scale\(1\.5\)"))
+    page.keyboard.press("0")
+    expect(image).not_to_have_class(ZOOMED)
+
+    # Ctrl + wheel, which is how browsers report a trackpad pinch, zooms around the pointer.
+    page.mouse.move(x, y)
+    page.keyboard.down("Control")
+    page.mouse.wheel(0, -100)
+    page.keyboard.up("Control")
+    expect(image).to_have_class(ZOOMED)
+    assert photo_point(image, x, y) == pytest.approx([0.4, 0.45], abs=0.003)
+
+    # The next photo, and this one when it comes back, start out fitted again.
+    page.keyboard.press("ArrowRight")
+    expect(caption).to_contain_text("2/2")
+    expect(image).not_to_have_class(ZOOMED)
+    page.keyboard.press("ArrowLeft")
+    expect(caption).to_contain_text("1/2")
+    expect(image).not_to_have_class(ZOOMED)
+    expect(image).not_to_have_attribute("style", re.compile("scale"))
+    page.keyboard.press("+")
+    expect(image).to_have_attribute("style", re.compile(r"scale\(1\.5\)"))
+    context.close()
+
+
+def test_photos_pinch_zoom_and_swipe_on_a_phone(stack: tuple[FakeGitHub, str], browser: Browser) -> None:
+    _, base = stack
+    context, page = signed_in(
+        browser,
+        base,
+        viewport={"width": 390, "height": 844},
+        device_scale_factor=3,
+        is_mobile=True,
+        has_touch=True,
+        user_agent=IPHONE_UA,
+        reduced_motion="reduce",
+    )
+    album = make_album(page, "Pinch", photos=2)
+    page.locator("#ios-hint-close").tap()
+    open_album(page, album, 2)
+    page.locator(".tile").first.tap()
+    wait_for_photo(page)
+    image = page.locator("#lightbox-stage img")
+    caption = page.locator("#lightbox-caption")
+    box = image.bounding_box()
+    assert box
+    cx, cy = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    send = touchscreen(page)
+
+    # Two fingers spreading from 60 to 150 px apart zoom the photo 2.5 times, not the page.
+    send("touchStart", (cx - 30, cy), (cx + 30, cy))
+    for spread in (45, 60, 75):
+        send("touchMove", (cx - spread, cy), (cx + spread, cy))
+    send("touchEnd")
+    expect(image).to_have_class(ZOOMED)
+    expect(image).to_have_attribute("style", re.compile(r"scale\(2\.5\)"))
+    assert photo_point(image, cx, cy) == pytest.approx([0.5, 0.5], abs=0.005)
+    assert page.evaluate("() => visualViewport.scale") == 1
+    shot(page, "26-iphone-pinch-zoom")
+
+    # Zoomed in, one finger pans the photo rather than swiping to the next one.
+    send("touchStart", (cx, cy))
+    for step in (40, 80, 120):
+        send("touchMove", (cx - step, cy))
+    send("touchEnd")
+    expect(caption).to_contain_text("1/2")
+    assert photo_point(image, cx - 120, cy) == pytest.approx([0.5, 0.5], abs=0.005)
+
+    # A double tap zooms back out; then a swipe steps to the next photo.
+    page.touchscreen.tap(cx, cy)
+    page.touchscreen.tap(cx, cy)
+    expect(image).not_to_have_class(ZOOMED)
+    send("touchStart", (cx + 100, cy))
+    for step in (50, 0, -50, -100):
+        send("touchMove", (cx + step, cy))
+    send("touchEnd")
+    expect(caption).to_contain_text("2/2")
+    wait_for_photo(page)
+    page.touchscreen.tap(cx, cy)
+    page.touchscreen.tap(cx, cy)
+    expect(image).to_have_attribute("style", re.compile(r"scale\(2\.5\)"))
+    context.close()
+
+
+STUB_SHARE = """(fails) => {
+  window.shared = [];
+  navigator.share = async (data) => {
+    window.shared.push(data);
+    if (fails) throw new DOMException('Share is not allowed', 'NotAllowedError');
+  };
+}"""
+
+
+def test_links_to_albums_and_photos_are_copied_or_shared(
+    stack: tuple[FakeGitHub, str], browser: Browser
+) -> None:
+    _, base = stack
+    context, page = signed_in(browser, base)
+    context.grant_permissions(["clipboard-read", "clipboard-write"], origin=base)
+    album = make_album(page, "Linked", photos=2)
+    ids = open_album(page, album, 2)
+    copied = f"Link copied — only people with access to {DATA_REPO} can open it"
+
+    # On a computer the link is copied.
+    page.locator("#album-menu summary").click()
+    page.locator("#album-menu .menu-item", has_text="Share link").click()
+    expect(page.locator("#toast")).to_have_text(copied)
+    assert page.evaluate("() => navigator.clipboard.readText()") == f"{base}/#/album/{album}"
+    shot(page, "27-link-copied")
+
+    page.evaluate("() => navigator.clipboard.writeText('')")
+    page.locator(".tile").nth(1).click()
+    share = page.locator("#lightbox-share")
+    expect(share).to_have_attribute("aria-label", "Share a link to this photo")
+    share.click()
+    link = f"{base}/#/album/{album}/{ids[1]}"
+    page.wait_for_function("(link) => navigator.clipboard.readText().then((text) => text === link)", arg=link)
+
+    # Whoever opens the link sees that photo.
+    other = context.new_page()
+    other.goto(link)
+    expect(other.locator("#lightbox")).to_be_visible()
+    expect(other.locator("#lightbox-caption")).to_contain_text("linked-1 · ")
+    context.close()
+
+    # A phone opens its share sheet, and copies the link if sharing fails.
+    context, page = signed_in(
+        browser,
+        base,
+        viewport={"width": 390, "height": 844},
+        is_mobile=True,
+        has_touch=True,
+        user_agent=IPHONE_UA,
+    )
+    context.grant_permissions(["clipboard-read", "clipboard-write"], origin=base)
+    page.locator("#ios-hint-close").tap()
+    open_album(page, album, 2)
+    page.evaluate(STUB_SHARE, False)
+    page.locator("#album-menu summary").tap()
+    page.locator("#album-menu .menu-item", has_text="Share link").tap()
+    page.wait_for_function("() => window.shared.length === 1")
+    assert page.evaluate("() => window.shared") == [{"title": "Linked", "url": f"{base}/#/album/{album}"}]
+
+    page.evaluate(STUB_SHARE, True)
+    page.locator(".tile").first.tap()
+    page.locator("#lightbox-share").tap()
+    expect(page.locator("#toast")).to_have_text(copied)
+    assert page.evaluate("() => window.shared") == [
+        {"title": "linked-0", "url": f"{base}/#/album/{album}/{ids[0]}"}
+    ]
+    assert page.evaluate("() => navigator.clipboard.readText()") == f"{base}/#/album/{album}/{ids[0]}"
+    context.close()
+
+
+HOLD_SUNSET = """() => {
+  const makeThumb = window.makeThumb;
+  window.makeThumb = (file) =>
+    file.name === 'sunset.jpg'
+      ? new Promise((resolve) => (window.releaseSunset = () => resolve(makeThumb(file))))
+      : makeThumb(file);
+}"""
+
+
+def test_files_the_album_already_holds_are_not_uploaded_again(
+    stack: tuple[FakeGitHub, str], browser: Browser
+) -> None:
+    _, base = stack
+    context, page = signed_in(browser, base)
+    album = make_album(page, "No doubles")
+    open_album(page, album, 0)
+    files = page.locator("#upload-input")
+    toast = page.locator("#toast")
+    rows = page.locator("#upload-progress li")
+    beach = {"name": "beach.jpg", "mimeType": "image/jpeg", "buffer": photo(0)}
+    files.set_input_files([beach, {"name": "hills.jpg", "mimeType": "image/jpeg", "buffer": photo(1)}])
+    expect(toast).to_have_text("2 files uploaded")
+    expect(page.locator(".tile")).to_have_count(2)
+
+    # The same photo under another name is recognised; the new one is held back to see it.
+    page.evaluate(HOLD_SUNSET)
+    files.set_input_files(
+        [
+            {**beach, "name": "beach (1).jpg"},
+            {"name": "sunset.jpg", "mimeType": "image/jpeg", "buffer": photo(2)},
+        ]
+    )
+    again = rows.filter(has_text="beach (1).jpg")
+    expect(again).to_contain_text("Already in this album ✓")
+    expect(again).to_have_class(re.compile(r"\bduplicate\b"))
+    expect(rows.filter(has_text="sunset.jpg")).to_contain_text("Preparing…")
+    shot(page, "28-already-in-the-album")
+    page.evaluate("() => window.releaseSunset()")
+    expect(toast).to_have_text("1 file uploaded, 1 already in the album")
+    expect(page.locator(".tile")).to_have_count(3)
+    expect(rows).to_have_count(0)
+
+    files.set_input_files([beach])
+    expect(toast).to_have_text("That file was already in the album")
+    expect(rows).to_have_count(0)
+    page.reload()
+    expect(page.locator(".tile")).to_have_count(3)
+    assert sorted(tile_titles(page)) == ["beach", "hills", "sunset"]
     context.close()

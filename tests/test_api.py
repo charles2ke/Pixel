@@ -2,14 +2,21 @@ from __future__ import annotations
 
 import io
 import json
+import struct
+import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import UTC, datetime
+from random import Random
 
 import pytest
+import requests
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from pixel import archive as archive_names
-from pixel import store
+from pixel import metadata, store
 from pixel.app import GitDbError, create_app
 from pixel.audit import AuditLog
 from pixel.config import Settings
@@ -25,7 +32,9 @@ from tests.conftest import (
     mp4,
     sign_in,
 )
-from tests.fake_github import FakeGitHub
+from tests.fake_github import FakeGitHub, ServerThread
+
+SUMMER = "2024-07-14T18:32:05+02:00"
 
 
 def create_album(client: TestClient, title: str = "Holidays") -> str:
@@ -39,6 +48,33 @@ def upload(client: TestClient, album: str, name: str, data: bytes, thumb: bytes 
     if thumb is not None:
         files["thumb"] = ("thumb.jpg", thumb, "image/jpeg")
     return client.post(f"/api/albums/{album}/media", files=files)
+
+
+def exif(date: str = "2024:07:14 18:32:05", offset: str | None = "+02:00", *, endian: str = "<") -> bytes:
+    """EXIF as cameras write it: when the photo was taken, in the Exif sub-IFD."""
+    data = Image.Exif()
+    data.endian = endian
+    taken = data.get_ifd(0x8769)
+    taken[0x9003] = date
+    if offset:
+        taken[0x9011] = offset
+    return data.tobytes()
+
+
+def photo(kind: str = "JPEG", exif_data: bytes | None = None) -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", (8, 8), "teal").save(buffer, kind, exif=exif() if exif_data is None else exif_data)
+    return buffer.getvalue()
+
+
+def movie(moment: datetime | None, *, version: int = 0) -> bytes:
+    """An MP4 whose movie header, after the media data as cameras write it, says when it was made."""
+    seconds = int((moment - datetime(1904, 1, 1, tzinfo=UTC)).total_seconds()) if moment else 0
+    times = struct.pack(">QQ", seconds, seconds) if version else struct.pack(">II", seconds, seconds)
+    header = bytes([version, 0, 0, 0]) + times + struct.pack(">I", 1000) + bytes(8 if version else 4)
+    mvhd = struct.pack(">I4s", 8 + len(header), b"mvhd") + header
+    moov = struct.pack(">I4s", 8 + len(mvhd), b"moov") + mvhd
+    return mp4(0) + struct.pack(">I4s", 72, b"mdat") + bytes(64) + moov
 
 
 # ---------------------------------------------------------------- privacy
@@ -276,6 +312,76 @@ def test_bad_thumbnail_is_dropped_not_stored(client: TestClient) -> None:
     album = create_album(client)
     item = upload(client, album, "a.jpg", jpeg(), b"<html>").json()
     assert item["has_thumb"] is False
+
+
+def test_upload_records_when_a_photo_was_taken(github: tuple[FakeGitHub, str], client: TestClient) -> None:
+    state, _ = github
+    sign_in(client, OWNER)
+    album = create_album(client)
+    taken = upload(client, album, "sunset.jpg", photo()).json()
+    assert taken["taken_at"] == SUMMER
+    assert upload(client, album, "scan.jpg", jpeg()).json()["taken_at"] is None
+    document = json.loads(state.files(DATA_REPO)[f"data/media/{taken['id']}.json"])
+    assert document["taken_at"] == SUMMER
+    items = client.get(f"/api/albums/{album}").json()["items"]
+    assert [item["taken_at"] for item in items] == [SUMMER, None]
+
+
+def test_a_file_the_album_already_holds_is_not_stored_again(
+    github: tuple[FakeGitHub, str], client: TestClient
+) -> None:
+    state, _ = github
+    sign_in(client, OWNER)
+    album = create_album(client)
+    thumb = jpeg("green", (16, 12))
+    first = upload(client, album, "beach.jpg", jpeg(), thumb)
+    assert first.status_code == 201 and first.json()["duplicate"] is False
+    head = state.repos[DATA_REPO].heads["main"]
+
+    again = upload(client, album, "beach (1).jpg", jpeg())
+    assert again.status_code == 200, again.text
+    assert again.json()["duplicate"] is True
+    assert again.json()["id"] == first.json()["id"] and again.json()["filename"] == "beach.jpg"
+    assert state.repos[DATA_REPO].heads["main"] == head
+
+    # Another album may hold the same photo, and a thumbnail is not a photo of the album.
+    assert upload(client, create_album(client, "Best of"), "beach.jpg", jpeg()).status_code == 201
+    assert upload(client, album, "small.jpg", thumb).status_code == 201
+    assert len(client.get(f"/api/albums/{album}").json()["items"]) == 2
+    events = client.get("/api/audit").json()["events"]
+    assert [event["event"] for event in events].count("upload") == 3
+
+
+def test_identical_files_uploaded_together_are_stored_once(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    create_blob = store.create_blob
+
+    def slow_create_blob(db, data: bytes) -> str:
+        time.sleep(0.3)  # keep every upload in flight at once
+        return create_blob(db, data)
+
+    monkeypatch.setattr(store, "create_blob", slow_create_blob)
+    with ServerThread(create_app(settings)) as pixel:
+        headers = {"X-Pixel": "1"}
+        login = requests.post(f"{pixel.url}/api/login", json={"token": OWNER}, headers=headers, timeout=10)
+        assert login.status_code == 200, login.text
+        cookies = login.cookies.get_dict()
+        album = requests.post(
+            f"{pixel.url}/api/albums", json={"title": "Race"}, headers=headers, cookies=cookies, timeout=10
+        ).json()["id"]
+
+        def send(name: str) -> requests.Response:
+            files = {"file": (name, jpeg(), "image/jpeg")}
+            url = f"{pixel.url}/api/albums/{album}/media"
+            return requests.post(url, files=files, headers=headers, cookies=cookies, timeout=30)
+
+        with ThreadPoolExecutor(4) as pool:
+            responses = list(pool.map(send, ["a.jpg", "b.jpg", "c.jpg", "d.jpg"]))
+        items = requests.get(f"{pixel.url}/api/albums/{album}", cookies=cookies, timeout=10).json()["items"]
+    assert sorted(response.status_code for response in responses) == [200, 200, 200, 201]
+    assert len({response.json()["id"] for response in responses}) == 1
+    assert len(items) == 1
 
 
 def test_delete_media_and_album(github: tuple[FakeGitHub, str], client: TestClient) -> None:
@@ -593,6 +699,50 @@ def test_sniffing() -> None:
     assert store.sniff(b"\x00\x00\x00\x14ftypqt  ....") == "video/quicktime"
     assert store.sniff(b"\x1a\x45\xdf\xa3....") == "video/webm"
     assert store.sniff(b"<svg") is None
+
+
+def test_dates_taken_are_read_from_photo_and_video_metadata() -> None:
+    for kind, mime in (
+        ("JPEG", "image/jpeg"),
+        ("PNG", "image/png"),
+        ("WEBP", "image/webp"),
+        ("AVIF", "image/avif"),
+    ):
+        assert metadata.taken_at(photo(kind), mime) == SUMMER, kind
+    assert metadata.taken_at(photo("JPEG", exif(endian=">")), "image/jpeg") == SUMMER
+    # Without a UTC offset, the time stays the camera's clock time.
+    assert metadata.taken_at(photo("JPEG", exif(offset=None)), "image/jpeg") == "2024-07-14T18:32:05"
+    saved = Image.Exif()
+    saved[0x0132] = "2023:01:02 03:04:05"  # when the file was last saved: better than nothing
+    assert metadata.taken_at(photo("JPEG", saved.tobytes()), "image/jpeg") == "2023-01-02T03:04:05"
+    assert metadata.taken_at(photo("JPEG", exif("0000:00:00 00:00:00")), "image/jpeg") is None
+    assert metadata.taken_at(jpeg(), "image/jpeg") is None
+
+    filmed = datetime(2024, 7, 14, 16, 32, 5, tzinfo=UTC)
+    assert metadata.taken_at(movie(filmed), "video/mp4") == "2024-07-14T16:32:05Z"
+    assert metadata.taken_at(movie(filmed, version=1), "video/quicktime") == "2024-07-14T16:32:05Z"
+    assert metadata.taken_at(movie(None), "video/mp4") is None
+    assert metadata.taken_at(mp4(), "video/mp4") is None
+
+
+def test_damaged_metadata_gives_no_date_instead_of_an_error() -> None:
+    random = Random(7)
+    samples = {
+        "image/jpeg": photo("JPEG"),
+        "image/png": photo("PNG"),
+        "image/webp": photo("WEBP"),
+        "image/avif": photo("AVIF"),
+        "video/mp4": movie(datetime(2024, 7, 14, tzinfo=UTC), version=1),
+    }
+    for mime, data in samples.items():
+        damaged = [data[:cut] for cut in range(len(data))]
+        for _ in range(300):
+            changed = bytearray(data)
+            for _ in range(random.randint(1, 4)):
+                changed[random.randrange(len(changed))] = random.randrange(256)
+            damaged.append(bytes(changed))
+        for sample in damaged:
+            assert isinstance(metadata.taken_at(sample, mime), str | None)
 
 
 # ------------------------------------------------------------------ audit
