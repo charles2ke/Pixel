@@ -8,9 +8,12 @@ repository**, managed through [GitDb](https://github.com/charles2ke/GitDb).
 * **Privacy follows the repository's access settings.** Nothing is shared
   that GitHub would not show the visitor: every request is made to GitHub with
   the visitor's own token.
-* Albums show a thumbnail grid. Tapping a thumbnail opens the full photo, or
-  plays the video (streamed with HTTP range requests, so seeking works). Each
-  open photo has its own link, and an album can play as a slideshow.
+* Albums show a thumbnail grid, in the order the photos and videos were taken
+  (read from their EXIF data or video header) or the order they were added.
+  Tapping a thumbnail opens the full photo, which zooms with a double tap or a
+  pinch, or plays the video (streamed with HTTP range requests, so seeking
+  works). Albums and photos have links to share, and an album can play as a
+  slideshow.
 * **Organise from the browser:** edit albums, give photos a title and caption,
   pick the album cover, and select many photos at once to move them to another
   album, delete them or download them as one ZIP file.
@@ -43,23 +46,39 @@ collaborators with *Read* access. To share with everyone: make it public.
 
 ## Using pixel
 
-* **Album menu (⋯):** *Download all (ZIP)*, and for uploaders *Edit album*
-  (title and description) and *Delete album*. An album that still holds photos
-  and videos is only deleted after a confirmation that names how many.
+* **Album menu (⋯):** *Share link*, *Download all (ZIP)*, and for uploaders
+  *Edit album* (title and description) and *Delete album*. An album that still
+  holds photos and videos is only deleted after a confirmation that names how
+  many.
+* **Order:** *Oldest first* or *Newest first* by when each photo or video was
+  taken, or *Recently added*. The choice is remembered in the browser. Items
+  without a date taken (see [Supported files](#supported-files)) count from
+  when they were uploaded. Camera dates without a time zone are treated as UTC
+  for sorting, so their order is the same for every viewer.
 * **Select:** tap or click photos (Shift-click selects a range, *Select all*
   everything) to download them as one ZIP file or, with write access, move them
   to another album or delete them. Esc leaves select mode.
 * **Viewer:** ← / → or swipe to step through the album, **i** shows the details
-  (file, type, size, uploader, date; uploaders can edit the title and caption,
-  set the album cover or move the photo), ▶ starts a slideshow, Esc closes.
+  (when it was taken, file, type, size, uploader, upload date; uploaders can
+  edit the title and caption, set the album cover or move the photo), 🔗 shares
+  a link to it, ▶ starts a slideshow, Esc closes.
   The slideshow shows each photo for 4 seconds, plays videos to the end, keeps
   the screen awake where the browser allows it, and stops after the last item.
+* **Zoom:** double-click or double-tap a photo to zoom in where you point, and
+  again to zoom back out. Pinch on a touch screen or trackpad, or use Ctrl +
+  wheel, to zoom further (up to 8×); **+**, **−** and **0** zoom in, out and
+  back. Drag or scroll to look around a zoomed photo. A swipe that starts on a
+  zoomed photo pans it instead of stepping to the next one.
 * **Links:** an open photo's address (`#/album/<album>/<photo>`) opens that
   photo again — after a reload, with the back button, or for anyone else with
-  access.
+  access. *Share link* and 🔗 open the share sheet on phones and tablets, and
+  copy the link on computers. A link only opens for people who can read the
+  repository.
 * **Uploads:** drop files on the album, use **Upload**, or paste an image
   (Ctrl/⌘+V) while the album is open. Three files upload at a time; failed
   uploads stay listed with *Retry*. The first upload becomes the album cover.
+  A file the album already holds (the same contents, whatever its name) is not
+  stored again; it is listed as *Already in this album*.
 * **Visitors** (admins): filter by event and by login or IP address, and use
   *Load older* to page back through the log.
 
@@ -85,7 +104,7 @@ read visitors' IP addresses.
    and a fine-grained token with *Contents: read and write* on it only. Audit
    entries include visitor IP addresses and user agents; pixel logs a warning
    at startup if the audit repository is public.
-3. Install and run (Python 3.9+):
+3. Install and run (Python 3.11+):
 
    ```sh
    python -m venv .venv && . .venv/bin/activate
@@ -175,6 +194,10 @@ else (including SVG and HTML) is rejected. Thumbnails are generated in the
 browser at upload time. HEIC photos and some MOV videos only display in
 browsers that support them (for example Safari).
 
+When a photo was taken is read at upload from its EXIF data (JPEG, PNG, WebP,
+HEIC/HEIF, AVIF), and when a video was recorded from its movie header (MP4,
+MOV, M4V, 3GP). GIF and WebM files carry no such date.
+
 ## Limitations
 
 * Git keeps history: deleting a photo removes it from the album and the
@@ -192,6 +215,15 @@ browsers that support them (for example Safari).
   GitHub and are not compressed further (photos and videos already are).
 * A filtered visitor-log page looks through at most 1,000 events; *Load older*
   continues from there.
+* Photos and videos uploaded before pixel read dates taken have none, so they
+  sort by upload time. Uploading the same file again does not add one, because
+  the album already holds it.
+* A photo's date taken is shown in the camera's clock time, as cameras record
+  it. A video's is recorded in UTC and shown in the viewer's time zone. Some
+  phones write local time into videos instead, so those can sort a few hours
+  off.
+* Only identical files are recognised as already in an album, and only within
+  that album. An edited or re-encoded copy is a new photo.
 * One server process only (see Setup).
 
 ## Development

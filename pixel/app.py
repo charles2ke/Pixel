@@ -9,10 +9,11 @@ import logging
 import secrets
 import threading
 import time
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, AsyncIterator, Dict, Iterator, List, Optional, Tuple
+from typing import Any
 from urllib.parse import quote
 
 from fastapi import Body, Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
@@ -63,29 +64,29 @@ log = logging.getLogger("pixel")
 
 @dataclass
 class Viewer:
-    session: Optional[Session]
+    session: Session | None
     access: Access
     db: GitDb
 
     @property
-    def login(self) -> Optional[str]:
+    def login(self) -> str | None:
         return self.session.login if self.session else None
 
     @property
-    def token(self) -> Optional[str]:
+    def token(self) -> str | None:
         return self.session.token if self.session else None
 
 
-def create_app(settings: Optional[Settings] = None) -> FastAPI:
+def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     sessions = SessionStore(settings.session_idle_seconds, settings.session_max_seconds)
     audit_log = AuditLog(settings)
     anonymous_db = store.open_db(settings, None)
     anonymous_client = GitHubClient(None, api_url=settings.api_url)
-    anonymous_state: Dict[str, Any] = {"access": None, "checked": 0.0}
+    anonymous_state: dict[str, Any] = {"access": None, "checked": 0.0}
     anonymous_lock = threading.Lock()
     #: Prepared downloads: token -> (expires, session id, album id, media ids).
-    selections: Dict[str, Tuple[float, Optional[str], str, List[str]]] = {}
+    selections: dict[str, tuple[float, str | None, str, list[str]]] = {}
     selections_lock = threading.Lock()
 
     @asynccontextmanager
@@ -102,14 +103,14 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     app.state.sessions = sessions
 
     # ------------------------------------------------------------- helpers
-    def client_ip(request: Request) -> Optional[str]:
+    def client_ip(request: Request) -> str | None:
         if settings.trust_proxy:
             forwarded = request.headers.get("x-forwarded-for")
             if forwarded:
                 return forwarded.split(",")[0].strip()
         return request.client.host if request.client else None
 
-    def record(request: Request, viewer: Optional[Viewer], event: str, **fields: Any) -> None:
+    def record(request: Request, viewer: Viewer | None, event: str, **fields: Any) -> None:
         audit_log.record(
             event,
             at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -185,7 +186,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         if request.headers.get(CSRF_HEADER) != "1":
             raise HTTPException(403, "missing request header")
 
-    def read_limited(upload: UploadFile, limit: int) -> Optional[bytes]:
+    def read_limited(upload: UploadFile, limit: int) -> bytes | None:
         data = upload.file.read(limit + 1)
         return None if len(data) > limit else data
 
@@ -193,7 +194,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         fallback = "".join(ch if 32 <= ord(ch) < 127 and ch not in '"\\;' else "_" for ch in filename)
         return f"{kind}; filename=\"{fallback or 'download'}\"; filename*=UTF-8''{quote(filename)}"
 
-    def stream(request: Request, who: Viewer, item: Dict[str, Any], mode: str) -> Response:
+    def stream(request: Request, who: Viewer, item: dict[str, Any], mode: str) -> Response:
         field = "thumb" if mode == "thumb" else "path"
         path = store.safe_media_path(settings, item.get(field))
         if path is None:
@@ -219,7 +220,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         )
         return StreamingResponse(raw.iter_bytes(), status_code=raw.status, media_type=mime, headers=headers)
 
-    def remember_selection(who: Viewer, album_id: str, ids: List[str]) -> str:
+    def remember_selection(who: Viewer, album_id: str, ids: list[str]) -> str:
         token = secrets.token_urlsafe(24)
         now = time.monotonic()
         with selections_lock:
@@ -231,7 +232,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             selections[token] = (now + SELECTION_TTL, owner, album_id, ids)
         return token
 
-    def recall_selection(token: str, who: Viewer, album_id: str) -> Optional[List[str]]:
+    def recall_selection(token: str, who: Viewer, album_id: str) -> list[str] | None:
         with selections_lock:
             found = selections.get(token)
         if found is None:
@@ -243,8 +244,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             return None
         return ids
 
-    def zip_response(who: Viewer, album: Dict[str, Any], items: List[Dict[str, Any]]) -> Response:
-        def opener(path: Optional[str]) -> Any:
+    def zip_response(who: Viewer, album: dict[str, Any], items: list[dict[str, Any]]) -> Response:
+        def opener(path: str | None) -> Any:
             def fetch() -> Iterator[bytes]:
                 if path is None:
                     raise NotFoundError("not a valid media path")
@@ -263,7 +264,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 modified=item.get("_created_at"),
                 fetch=opener(store.safe_media_path(settings, item.get("path"))),
             )
-            for item, name in zip(items, names)
+            for item, name in zip(items, names, strict=True)
         ]
         filename = archive.safe_name(str(album.get("title") or ""), str(album["_id"])) + ".zip"
         headers = {"Content-Disposition": disposition("attachment", filename), "Cache-Control": "no-store"}
@@ -307,7 +308,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     # ------------------------------------------------------------ session
     @app.get("/api/session")
-    def get_session(request: Request, visit: bool = False) -> Dict[str, Any]:
+    def get_session(request: Request, visit: bool = False) -> dict[str, Any]:
         who = viewer(request)
         if visit:
             record(request, who, "visit", referrer=request.headers.get("referer"))
@@ -323,7 +324,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         }
 
     @app.post("/api/login", dependencies=[Depends(csrf)])
-    def login(request: Request, response: Response, payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    def login(request: Request, response: Response, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         token = payload.get("token")
         if (
             not isinstance(token, str)
@@ -371,7 +372,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         }
 
     @app.post("/api/logout", dependencies=[Depends(csrf)])
-    def logout(request: Request, response: Response) -> Dict[str, bool]:
+    def logout(request: Request, response: Response) -> dict[str, bool]:
         who = viewer(request)
         if who.session is not None:
             record(request, who, "sign_out")
@@ -381,19 +382,19 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     # ------------------------------------------------------------- albums
     @app.get("/api/albums")
-    def albums(request: Request) -> Dict[str, Any]:
+    def albums(request: Request) -> dict[str, Any]:
         who = require_view(request, viewer(request))
         return {"albums": store.list_albums(who.db)}
 
     @app.post("/api/albums", dependencies=[Depends(csrf)], status_code=201)
-    def create_album(request: Request, payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    def create_album(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         who = require_write(request, viewer(request))
         album = store.create_album(who.db, payload.get("title"), payload.get("description"), who.login or "")
         record(request, who, "create_album", album=album.get("_id"))
         return store.public_album(album)
 
     @app.get("/api/albums/{album_id}")
-    def album(request: Request, album_id: str) -> Dict[str, Any]:
+    def album(request: Request, album_id: str) -> dict[str, Any]:
         who = require_view(request, viewer(request))
         found = store.get_album(who.db, album_id)
         items = store.album_media(who.db, found["_id"])
@@ -401,7 +402,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         return {**store.public_album(found), "items": [store.public_media(item) for item in items]}
 
     @app.patch("/api/albums/{album_id}", dependencies=[Depends(csrf)])
-    def edit_album(request: Request, album_id: str, payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    def edit_album(request: Request, album_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         who = require_write(request, viewer(request))
         changes = {key: payload[key] for key in ("title", "description", "cover") if key in payload}
         if not changes:
@@ -411,14 +412,14 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         return store.public_album(found)
 
     @app.delete("/api/albums/{album_id}", dependencies=[Depends(csrf)])
-    def remove_album(request: Request, album_id: str, with_media: bool = False) -> Dict[str, Any]:
+    def remove_album(request: Request, album_id: str, with_media: bool = False) -> dict[str, Any]:
         who = require_write(request, viewer(request))
         deleted = store.delete_album(settings, who.db, album_id, with_media=with_media)
         record(request, who, "delete_album", album=album_id, count=deleted)
         return {"ok": True, "deleted": deleted}
 
     @app.get("/api/albums/{album_id}/download")
-    def download_album(request: Request, album_id: str, selection: Optional[str] = None) -> Response:
+    def download_album(request: Request, album_id: str, selection: str | None = None) -> Response:
         who = require_view(request, viewer(request))
         found = store.get_album(who.db, album_id)
         items = store.album_media(who.db, found["_id"])
@@ -435,8 +436,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     @app.post("/api/albums/{album_id}/download", dependencies=[Depends(csrf)])
     def prepare_download(
-        request: Request, album_id: str, payload: Dict[str, Any] = Body(...)
-    ) -> Dict[str, str]:
+        request: Request, album_id: str, payload: dict[str, Any] = Body(...)
+    ) -> dict[str, str]:
         """Remember a selection so the browser can download it with a short GET URL."""
         who = require_view(request, viewer(request))
         found = store.get_album(who.db, album_id)
@@ -447,16 +448,18 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     @app.post("/api/albums/{album_id}/media", dependencies=[Depends(csrf)], status_code=201)
     def upload(
         request: Request,
+        response: Response,
         album_id: str,
         file: UploadFile = File(...),
-        thumb: Optional[UploadFile] = File(None),
-    ) -> Dict[str, Any]:
+        thumb: UploadFile | None = File(None),
+    ) -> dict[str, Any]:
+        """Add a photo or video: 201 when stored, 200 when the album already holds its bytes."""
         who = require_write(request, viewer(request))
         data = read_limited(file, settings.max_upload_bytes)
         if data is None:
             raise HTTPException(413, "the file is too large")
         thumb_data = read_limited(thumb, store.MAX_THUMB_BYTES) if thumb is not None else None
-        item = store.add_media(
+        item, created = store.add_media(
             who.db,
             settings,
             album_id,
@@ -465,18 +468,21 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             thumb=thumb_data,
             actor=who.login or "",
         )
-        record(request, who, "upload", album=item["album"], media=item["_id"], size=item["size"])
-        return store.public_media(item)
+        if created:
+            record(request, who, "upload", album=item["album"], media=item["_id"], size=item["size"])
+        else:
+            response.status_code = 200
+        return {**store.public_media(item), "duplicate": not created}
 
     @app.delete("/api/media/{media_id}", dependencies=[Depends(csrf)])
-    def remove_media(request: Request, media_id: str) -> Dict[str, bool]:
+    def remove_media(request: Request, media_id: str) -> dict[str, bool]:
         who = require_write(request, viewer(request))
         item = store.delete_media(settings, who.db, media_id)
         record(request, who, "delete_media", album=item.get("album"), media=media_id)
         return {"ok": True}
 
     @app.patch("/api/media/{media_id}", dependencies=[Depends(csrf)])
-    def edit_media(request: Request, media_id: str, payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    def edit_media(request: Request, media_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         who = require_write(request, viewer(request))
         changes = {key: payload[key] for key in ("title", "description") if key in payload}
         if not changes:
@@ -493,7 +499,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         return store.public_media(item)
 
     @app.post("/api/albums/{album_id}/media/move", dependencies=[Depends(csrf)])
-    def move_media(request: Request, album_id: str, payload: Dict[str, Any] = Body(...)) -> Dict[str, int]:
+    def move_media(request: Request, album_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, int]:
         who = require_write(request, viewer(request))
         target = payload.get("album")
         items = store.move_media(settings, who.db, album_id, payload.get("ids"), target)
@@ -501,7 +507,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         return {"moved": len(items)}
 
     @app.post("/api/albums/{album_id}/media/delete", dependencies=[Depends(csrf)])
-    def remove_many(request: Request, album_id: str, payload: Dict[str, Any] = Body(...)) -> Dict[str, int]:
+    def remove_many(request: Request, album_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, int]:
         who = require_write(request, viewer(request))
         items = store.delete_media_many(settings, who.db, album_id, payload.get("ids"))
         record(request, who, "delete_media", album=album_id, count=len(items))
@@ -536,10 +542,10 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     def audit(
         request: Request,
         limit: int = 200,
-        before: Optional[str] = None,
-        event: Optional[str] = None,
-        who: Optional[str] = None,
-    ) -> Dict[str, Any]:
+        before: str | None = None,
+        event: str | None = None,
+        who: str | None = None,
+    ) -> dict[str, Any]:
         reader = viewer(request)
         if reader.session is None or not reader.access.is_admin:
             record(request, reader, "access_denied", need="admin")
@@ -550,7 +556,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         return {"enabled": audit_log.enabled, "events": events, "next": cursor}
 
     @app.get("/api/health")
-    def health() -> Dict[str, str]:
+    def health() -> dict[str, str]:
         return {"status": "ok"}
 
     # ------------------------------------------------------------- static

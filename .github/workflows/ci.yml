@@ -11,11 +11,16 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest supported Python and the one the container image uses.
+        python-version: ["3.11", "3.14"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
           cache: pip
       - name: Install
         run: |
@@ -31,8 +36,8 @@ jobs:
           PIXEL_SCREENSHOTS: test-results/screenshots
         run: pytest -q
       - name: Upload Playwright screenshots
-        if: always()
-        uses: actions/upload-artifact@v4
+        if: always() && matrix.python-version == '3.14'
+        uses: actions/upload-artifact@v7
         with:
           name: playwright-screenshots
           path: test-results/screenshots
