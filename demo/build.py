@@ -704,6 +704,7 @@ def build(out: Path) -> dict[str, Any]:
                     "kind": "photo",
                     "mime": "image/jpeg",
                     "size": len(original),
+                    "sha256": hashlib.sha256(original).hexdigest(),
                     "has_thumb": True,
                     "taken_at": taken,
                     "uploaded_by": spec["uploaded_by"],
