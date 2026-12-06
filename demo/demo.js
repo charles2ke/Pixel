@@ -363,7 +363,7 @@
     const file = body instanceof FormData ? body.get("file") : null;
     if (!(file instanceof Blob)) throw new HttpError(422, "choose a photo or video to upload");
     if (file.size > MAX_UPLOAD) throw new HttpError(413, "the file is too large");
-    const album = getAlbum(id);
+    getAlbum(id);
     const data = new Uint8Array(await file.arrayBuffer());
     if (!data.length) throw new HttpError(422, "the file is empty");
     const mime = sniff(data);
@@ -375,6 +375,7 @@
       if (thumb.size > MAX_THUMB || !["image/jpeg", "image/png", "image/webp"].includes(thumbMime)) thumb = null;
     } else thumb = null;
     const hash = await digest(data);
+    const album = getAlbum(id);
     const copy = hash && albumItems(album.id).find((item) => item.sha256 === hash);
     if (copy) return { ...publicMedia(copy), duplicate: true };
     const name = cleanFilename(file.name);
