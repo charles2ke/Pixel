@@ -1917,6 +1917,8 @@ async function showMemories(years) {
   const now = new Date();
   const today = localDay(now);
   const params = new URLSearchParams({ date: today, offset: String(-now.getTimezoneOffset()) });
+  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  if (timezone) params.set("timezone", timezone);
   const { items } = await api(`/api/memories?${params}`);
   if (ticket !== routeTicket) return;
   state.view = "memories";

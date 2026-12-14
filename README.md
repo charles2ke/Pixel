@@ -63,8 +63,9 @@ collaborators with *Read* access. To share with everyone: make it public.
   years, each grouped by how many years ago. Pick *1 year ago*, *2 years ago*,
   … or type any number into *Years back* to see only that year
   (`#/memories/<years>` links straight to it). Items count on the day they
-  were taken (as the camera's clock showed it; videos in your time zone), or
-  were uploaded when they have no date taken. A photo from 29 February shows
+  were taken (as the camera's clock showed it; videos in your time zone at the
+  time), or were uploaded when they have no date taken (also in your time zone
+  at the time). A photo from 29 February shows
   on 28 February in other years. Tapping a memory opens it in its album.
 * **Select:** tap or click photos (Shift-click selects a range, *Select all*
   everything) to download them as one ZIP file or, with write access, move them

@@ -685,7 +685,9 @@ def test_memories_show_this_day_this_month_and_years_back(
     upload_photo(page, album, "summer.jpg", dated_photo(0, "2025:07:14 12:00:00"), 0)
 
     page.goto("/#/")
-    page.locator("#memories-link").click()
+    with page.expect_request(re.compile(r"/api/memories\?")) as memory_request:
+        page.locator("#memories-link").click()
+    assert "timezone=Europe%2FLondon" in memory_request.value.url
     expect(page).to_have_url(re.compile(r"#/memories$"))
     expect(page.get_by_role("heading", name="Memories", exact=True)).to_be_visible()
     day = page.locator("#on-this-day")
@@ -749,6 +751,38 @@ def test_memories_show_this_day_this_month_and_years_back(
     expect(page.locator(".memory-years")).to_be_visible()
     assert page.evaluate("() => document.documentElement.scrollWidth") <= 390
     shot(page, "31-memories-on-a-phone")
+    context.close()
+
+
+def test_memories_use_historical_time_zone_in_browser(
+    stack: tuple[FakeGitHub, str], browser: Browser
+) -> None:
+    from tests.test_api import movie
+
+    _, base = stack
+    context = new_context(browser, base, viewport=DESKTOP, locale="en-GB", timezone_id="Europe/London")
+    page = context.new_page()
+    page.clock.set_fixed_time(datetime(2026, 10, 14, 9, 0, tzinfo=UTC))
+    page.goto("/")
+    sign_in(page, OWNER)
+    expect(page.locator("#user-chip")).to_be_visible()
+    album = make_album(page, "Time zones")
+    upload = page.request.post(
+        f"/api/albums/{album}/media",
+        multipart={
+            "file": {
+                "name": "winter.mp4",
+                "mimeType": "video/mp4",
+                "buffer": movie(datetime(2025, 10, 31, 23, 30, tzinfo=UTC)),
+            },
+            "thumb": {"name": "thumb.jpg", "mimeType": "image/jpeg", "buffer": thumbnail(0)},
+        },
+        headers=CSRF,
+    )
+    assert upload.status == 201, upload.text()
+    page.goto("/#/memories")
+    expect(page.locator("#this-month .tile[title='winter · Time zones']")).to_be_visible()
+    shot(page, "32-memories-historical-time-zone")
     context.close()
 
 

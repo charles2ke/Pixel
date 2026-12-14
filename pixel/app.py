@@ -16,6 +16,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import Body, Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -542,19 +543,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # ----------------------------------------------------------- memories
     @app.get("/api/memories")
-    def memories(request: Request, date: str | None = None, offset: int = 0) -> dict[str, Any]:
-        """Photos and videos from this month in earlier years, for the viewer's ``date`` and ``offset``."""
+    def memories(
+        request: Request, date: str | None = None, offset: int = 0, timezone: str | None = None
+    ) -> dict[str, Any]:
+        """Photos and videos from this month in earlier years, in the viewer's time zone."""
         who = require_view(request, viewer(request))
         if not -MAX_UTC_OFFSET <= offset <= MAX_UTC_OFFSET:
             raise HTTPException(422, "offset must be the viewer's UTC offset in minutes")
+        try:
+            viewer_zone = ZoneInfo(timezone) if timezone is not None else None
+        except (ValueError, ZoneInfoNotFoundError) as exc:
+            raise HTTPException(422, "timezone must be a valid IANA time zone") from exc
         if date is None:
-            today = (datetime.now(UTC) + timedelta(minutes=offset)).date()
+            now = datetime.now(UTC)
+            today = (now.astimezone(viewer_zone) if viewer_zone else now + timedelta(minutes=offset)).date()
         else:
             try:
                 today = datetime.strptime(date, "%Y-%m-%d").date()
             except ValueError as exc:
                 raise HTTPException(422, "date must look like YYYY-MM-DD") from exc
-        items = store.memories(who.db, today, offset)
+        items = store.memories(who.db, today, offset, viewer_zone)
         record(request, who, "view_memories", count=len(items))
         return {"date": today.isoformat(), "items": items}
 

@@ -372,7 +372,33 @@ def test_memories_follow_repository_access(settings: Settings) -> None:
         assert friend.get("/api/memories", params={"date": "2026-12-14"}).json()["items"] == []
 
 
+def test_memories_use_historical_time_zone_rules(client: TestClient) -> None:
+    sign_in(client, OWNER)
+    album = create_album(client)
+    winter = upload(client, album, "winter.mp4", movie(datetime(2025, 10, 31, 23, 30, tzinfo=UTC))).json()[
+        "id"
+    ]
+    summer = upload(client, album, "summer.mp4", movie(datetime(2025, 10, 1, 23, 30, tzinfo=UTC))).json()[
+        "id"
+    ]
+    camera = upload(client, album, "camera.jpg", photo("JPEG", exif("2025:10:31 23:30:00", "+02:00"))).json()[
+        "id"
+    ]
+
+    params = {"date": "2026-10-14", "offset": 60, "timezone": "Europe/London"}
+    response = client.get("/api/memories", params=params)
+    assert response.status_code == 200
+    assert [(item["id"], item["memory_date"]) for item in response.json()["items"]] == [
+        (summer, "2025-10-02"),
+        *sorted([(winter, "2025-10-31"), (camera, "2025-10-31")]),
+    ]
+    assert client.get("/api/memories", params={**params, "timezone": "Not/A_Zone"}).status_code == 422
+    assert client.get("/api/memories", params={**params, "timezone": "../UTC"}).status_code == 422
+
+
 def test_memory_dates_use_the_upload_time_without_a_date_taken() -> None:
+    from zoneinfo import ZoneInfo
+
     uploaded = {"_created_at": "2025-12-31T23:30:00Z"}
     assert store.memory_date(uploaded) == datetime(2025, 12, 31).date()
     assert store.memory_date(uploaded, 60) == datetime(2026, 1, 1).date()
@@ -380,6 +406,9 @@ def test_memory_dates_use_the_upload_time_without_a_date_taken() -> None:
         "2024-07-14"
     )
     assert store.memory_date({**uploaded, "taken_at": "garbage"}) == datetime(2025, 12, 31).date()
+    assert store.memory_date(uploaded, 60, ZoneInfo("Europe/London")) == datetime(2025, 12, 31).date()
+    summer = {"_created_at": "2025-07-31T23:30:00Z"}
+    assert store.memory_date(summer, 0, ZoneInfo("Europe/London")) == datetime(2025, 8, 1).date()
     assert store.memory_date({}) is None
 
 

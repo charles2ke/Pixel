@@ -18,7 +18,7 @@ import logging
 import re
 import threading
 from collections.abc import Iterable, Iterator
-from datetime import UTC, date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
 from typing import Any
 
 from gitdb import (
@@ -352,14 +352,16 @@ def album_media(db: GitDb, album_id: str) -> list[dict[str, Any]]:
     return items
 
 
-def memory_date(item: dict[str, Any], offset_minutes: int = 0) -> date | None:
-    """Return the day a photo or video counts on in memories, for a viewer ``offset_minutes`` east of UTC.
+def memory_date(
+    item: dict[str, Any], offset_minutes: int = 0, viewer_zone: tzinfo | None = None
+) -> date | None:
+    """Return the day a photo or video counts on in memories in the viewer's time zone.
 
     Camera clock times (with or without the camera's UTC offset) keep the day
     the camera showed. Video times are UTC and the upload time is used for
     items without a date taken; both are moved into the viewer's time zone.
     """
-    viewer = timezone(timedelta(minutes=offset_minutes))
+    viewer = viewer_zone or timezone(timedelta(minutes=offset_minutes))
     taken = item.get("taken_at")
     if isinstance(taken, str) and taken:
         try:
@@ -382,7 +384,9 @@ def memory_date(item: dict[str, Any], offset_minutes: int = 0) -> date | None:
     return None
 
 
-def memories(db: GitDb, today: date, offset_minutes: int = 0) -> list[dict[str, Any]]:
+def memories(
+    db: GitDb, today: date, offset_minutes: int = 0, viewer_zone: tzinfo | None = None
+) -> list[dict[str, Any]]:
     """Return every photo and video from ``today``'s month in earlier years, oldest first.
 
     Each item carries ``memory_date``, the day it counts on (see
@@ -396,7 +400,7 @@ def memories(db: GitDb, today: date, offset_minutes: int = 0) -> list[dict[str, 
         album_id = str(item.get("album"))
         if album_id not in titles:
             continue
-        day = memory_date(item, offset_minutes)
+        day = memory_date(item, offset_minutes, viewer_zone)
         if day is None or day.month != today.month or day.year >= today.year:
             continue
         public = {**public_media(item), "memory_date": day.isoformat(), "album_title": titles[album_id]}
