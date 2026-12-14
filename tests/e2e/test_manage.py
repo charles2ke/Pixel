@@ -1,7 +1,7 @@
 """End-to-end tests for organising an album: editing, captions, covers, links
 to a photo, selecting, moving, ZIP downloads, slideshows, pasted and retried
 uploads, filtering the visitor log, sorting by when photos were taken,
-zooming, sharing links and files the album already holds.
+memories, zooming, sharing links and files the album already holds.
 
 Screenshots continue the numbering of ``test_ui.py``.
 """
@@ -12,6 +12,7 @@ import io
 import re
 import zipfile
 from collections.abc import Callable, Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -663,6 +664,126 @@ def test_camera_times_are_consistent_across_viewer_timezones(
         )
         context.close()
     owner.close()
+
+
+def test_memories_show_this_day_this_month_and_years_back(
+    stack: tuple[FakeGitHub, str], browser: Browser
+) -> None:
+    _, base = stack
+    context = new_context(browser, base, viewport=DESKTOP, locale="en-GB", timezone_id="Europe/London")
+    page = context.new_page()
+    # No other test has photos taken in October, so these are the only memories.
+    page.clock.set_fixed_time(datetime(2026, 10, 14, 9, 0, tzinfo=UTC))
+    page.goto("/")
+    sign_in(page, OWNER)
+    expect(page.locator("#user-chip")).to_be_visible()
+    album = make_album(page, "Octobers")
+    upload_photo(page, album, "first-snow.jpg", dated_photo(0, "2024:10:14 09:00:00"), 0)
+    upload_photo(page, album, "market.jpg", dated_photo(1, "2025:10:14 18:00:00", "+02:00"), 1)
+    upload_photo(page, album, "lights.jpg", dated_photo(2, "2025:10:24 20:00:00"), 2)
+    upload_photo(page, album, "skating.jpg", dated_photo(3, "2021:10:02 11:00:00"), 3)
+    upload_photo(page, album, "summer.jpg", dated_photo(0, "2025:07:14 12:00:00"), 0)
+
+    page.goto("/#/")
+    with page.expect_request(re.compile(r"/api/memories\?")) as memory_request:
+        page.locator("#memories-link").click()
+    assert "timezone=Europe%2FLondon" in memory_request.value.url
+    expect(page).to_have_url(re.compile(r"#/memories$"))
+    expect(page.get_by_role("heading", name="Memories", exact=True)).to_be_visible()
+    day = page.locator("#on-this-day")
+    month = page.locator("#this-month")
+    expect(day.locator(".tile")).to_have_count(2)
+    assert day.locator(".tile").evaluate_all("(t) => t.map((n) => n.title)") == [
+        "market · Octobers",
+        "first-snow · Octobers",
+    ]
+    expect(day.locator("h3")).to_have_text(["1 year ago · 14 October 2025", "2 years ago · 14 October 2024"])
+    assert month.locator(".tile").evaluate_all("(t) => t.map((n) => n.title)") == [
+        "lights · Octobers",
+        "skating · Octobers",
+    ]
+    expect(month.locator("h3")).to_have_text(["1 year ago · October 2025", "5 years ago · October 2021"])
+    chips = page.locator(".memory-years .chip")
+    expect(chips).to_have_text(["All years", "1 year ago", "2 years ago", "5 years ago"])
+    expect(chips.first).to_have_attribute("aria-current", "page")
+    page.wait_for_function(
+        "() => [...document.querySelectorAll('.tile img')].every((i) => i.complete && i.naturalWidth > 0)"
+    )
+    expect(page.locator("#toast")).to_be_hidden(timeout=10000)
+    shot(page, "29-memories-on-this-day-and-this-month", full_page=True)
+
+    chips.filter(has_text="2 years ago").click()
+    expect(page).to_have_url(re.compile(r"#/memories/2$"))
+    expect(page.get_by_role("heading", name="Memories · 2 years ago")).to_be_visible()
+    expect(day.locator(".tile")).to_have_count(1)
+    expect(day.locator(".tile")).to_have_attribute("title", "first-snow · Octobers")
+    expect(month).to_contain_text("Nothing else from October 2 years ago.")
+
+    years = page.get_by_label("Years back")
+    expect(years).to_have_value("2")
+    years.fill("5")
+    page.locator("#memory-years-show").click()
+    expect(page).to_have_url(re.compile(r"#/memories/5$"))
+    expect(day).to_contain_text("Nothing from 14 October 5 years ago.")
+    expect(month.locator(".tile")).to_have_count(1)
+    expect(month.locator(".tile")).to_have_attribute("title", "skating · Octobers")
+    shot(page, "30-memories-five-years-back")
+
+    years.fill("3")
+    years.press("Enter")
+    expect(page).to_have_url(re.compile(r"#/memories/3$"))
+    expect(page.locator("main .tile")).to_have_count(0)
+    years.fill("")
+    years.press("Enter")
+    expect(page).to_have_url(re.compile(r"#/memories$"))
+    expect(page.locator("main .tile")).to_have_count(4)
+
+    # A memory opens in its album's viewer.
+    day.locator(".tile").first.click()
+    expect(page.locator("#lightbox")).to_be_visible()
+    expect(page.locator("#lightbox-caption")).to_contain_text("market · ")
+    expect(page).to_have_url(re.compile(rf"#/album/{album}/[^/]+$"))
+    page.keyboard.press("Escape")
+    page.go_back()
+    expect(page).to_have_url(re.compile(r"#/memories$"))
+    expect(day.locator(".tile")).to_have_count(2)
+    page.set_viewport_size({"width": 390, "height": 844})
+    expect(page.locator(".memory-years")).to_be_visible()
+    assert page.evaluate("() => document.documentElement.scrollWidth") <= 390
+    shot(page, "31-memories-on-a-phone")
+    context.close()
+
+
+def test_memories_use_historical_time_zone_in_browser(
+    stack: tuple[FakeGitHub, str], browser: Browser
+) -> None:
+    from tests.test_api import movie
+
+    _, base = stack
+    context = new_context(browser, base, viewport=DESKTOP, locale="en-GB", timezone_id="Europe/London")
+    page = context.new_page()
+    page.clock.set_fixed_time(datetime(2026, 10, 14, 9, 0, tzinfo=UTC))
+    page.goto("/")
+    sign_in(page, OWNER)
+    expect(page.locator("#user-chip")).to_be_visible()
+    album = make_album(page, "Time zones")
+    upload = page.request.post(
+        f"/api/albums/{album}/media",
+        multipart={
+            "file": {
+                "name": "winter.mp4",
+                "mimeType": "video/mp4",
+                "buffer": movie(datetime(2025, 10, 31, 23, 30, tzinfo=UTC)),
+            },
+            "thumb": {"name": "thumb.jpg", "mimeType": "image/jpeg", "buffer": thumbnail(0)},
+        },
+        headers=CSRF,
+    )
+    assert upload.status == 201, upload.text()
+    page.goto("/#/memories")
+    expect(page.locator("#this-month .tile[title='winter · Time zones']")).to_be_visible()
+    shot(page, "32-memories-historical-time-zone")
+    context.close()
 
 
 def test_photos_zoom_and_pan_with_a_mouse_and_keys(stack: tuple[FakeGitHub, str], browser: Browser) -> None:

@@ -18,6 +18,7 @@ import logging
 import re
 import threading
 from collections.abc import Iterable, Iterator
+from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
 from typing import Any
 
 from gitdb import (
@@ -349,6 +350,63 @@ def album_media(db: GitDb, album_id: str) -> list[dict[str, Any]]:
     items = db.collection(MEDIA).find_by("album", album_id)
     items.sort(key=lambda item: str(item.get("_id", "")))
     return items
+
+
+def memory_date(
+    item: dict[str, Any], offset_minutes: int = 0, viewer_zone: tzinfo | None = None
+) -> date | None:
+    """Return the day a photo or video counts on in memories in the viewer's time zone.
+
+    Camera clock times (with or without the camera's UTC offset) keep the day
+    the camera showed. Video times are UTC and the upload time is used for
+    items without a date taken; both are moved into the viewer's time zone.
+    """
+    viewer = viewer_zone or timezone(timedelta(minutes=offset_minutes))
+    taken = item.get("taken_at")
+    if isinstance(taken, str) and taken:
+        try:
+            moment = datetime.fromisoformat(taken)
+        except ValueError:
+            moment = None
+        if moment is not None:
+            if moment.tzinfo is not None and taken.endswith("Z"):
+                moment = moment.astimezone(viewer)
+            return moment.date()
+    created = item.get("_created_at")
+    if isinstance(created, str) and created:
+        try:
+            moment = datetime.fromisoformat(created)
+        except ValueError:
+            return None
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=UTC)
+        return moment.astimezone(viewer).date()
+    return None
+
+
+def memories(
+    db: GitDb, today: date, offset_minutes: int = 0, viewer_zone: tzinfo | None = None
+) -> list[dict[str, Any]]:
+    """Return every photo and video from ``today``'s month in earlier years, oldest first.
+
+    Each item carries ``memory_date``, the day it counts on (see
+    :func:`memory_date`), and the title of its album.
+    """
+    refresh(db, ALBUMS)
+    refresh(db, MEDIA)
+    titles = {str(album["_id"]): str(album.get("title") or "") for album in db.collection(ALBUMS).all()}
+    found: list[tuple[date, str, dict[str, Any]]] = []
+    for item in db.collection(MEDIA).all():
+        album_id = str(item.get("album"))
+        if album_id not in titles:
+            continue
+        day = memory_date(item, offset_minutes, viewer_zone)
+        if day is None or day.month != today.month or day.year >= today.year:
+            continue
+        public = {**public_media(item), "memory_date": day.isoformat(), "album_title": titles[album_id]}
+        found.append((day, str(item.get("_id", "")), public))
+    found.sort(key=lambda entry: (entry[0], entry[1]))
+    return [public for _, _, public in found]
 
 
 def create_album(db: GitDb, title: Any, description: Any, actor: str) -> dict[str, Any]:
