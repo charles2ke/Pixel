@@ -471,7 +471,8 @@
     if (!Number.isInteger(offset) || Math.abs(offset) > 14 * 60) throw new HttpError(422, "offset must be the viewer's UTC offset in minutes");
     const asked = query.get("date");
     const today = asked === null ? new Date(Date.now() + offset * 60000).toISOString().slice(0, 10) : asked;
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(today) || new Date(`${today}T00:00:00Z`).toISOString().slice(0, 10) !== today) {
+    const date = new Date(`${today}T00:00:00Z`);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(today) || Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== today) {
       throw new HttpError(422, "date must look like YYYY-MM-DD");
     }
     const items = [];
