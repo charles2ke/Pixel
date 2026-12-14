@@ -931,6 +931,77 @@ select:focus {
   margin: 0;
 }
 
+/* ------------------------------------------------------------- memories */
+.memory-years {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 1rem;
+  margin-bottom: 1.25rem;
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 0 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--text);
+  font-size: 0.9rem;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.chip.active {
+  border-color: transparent;
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  color: #fff;
+  font-weight: 600;
+}
+
+.chip:focus-visible {
+  outline: 3px solid #b7adff;
+  outline-offset: 2px;
+}
+
+.years-form {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.years-form input {
+  width: 6.5rem;
+}
+
+.memories {
+  margin-bottom: 1.75rem;
+}
+
+.memories > h2 {
+  font-size: 1.25rem;
+  margin-bottom: 0.5rem;
+}
+
+.memory-group h3 {
+  font-size: 1rem;
+  margin: 0.9rem 0 0.5rem;
+}
+
+.tile.memory {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
 /* ---------------------------------------------------------------- audit */
 .audit-filters {
   display: flex;

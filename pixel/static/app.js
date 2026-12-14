@@ -11,7 +11,7 @@ const state = {
   album: null,
   items: [],
   index: -1,
-  view: null, // "albums", "album" or "audit" once that view has rendered
+  view: null, // "albums", "album", "memories" or "audit" once that view has rendered
   selecting: false,
   selected: new Set(),
   anchor: -1,
@@ -42,6 +42,7 @@ const AUDIT_EVENTS = [
   "sign_out",
   "view_album",
   "view_media",
+  "view_memories",
   "download",
   "download_album",
   "upload",
@@ -175,6 +176,7 @@ let viewerBack = null;
 const albumHash = (id) => `#/album/${encodeURIComponent(id)}`;
 const mediaHash = (albumId, mediaId) => `${albumHash(albumId)}/${encodeURIComponent(mediaId)}`;
 const isMediaHash = () => /^#\/album\/[^/]+\/[^/]+$/.test(location.hash);
+const memoriesHash = (years) => (years ? `#/memories/${years}` : "#/memories");
 
 function setHash(hash, replace = false) {
   if (location.hash !== hash) history[replace ? "replaceState" : "pushState"](null, "", hash);
@@ -305,7 +307,12 @@ async function showAlbums() {
     "div",
     { class: "view-header" },
     el("h1", { text: "Albums" }),
-    access().can_write ? el("button", { class: "button", type: "button", onclick: () => openAlbumDialog(), text: "+ New album" }) : null,
+    el(
+      "div",
+      { class: "header-actions" },
+      albums.length ? el("a", { id: "memories-link", class: "button ghost", href: memoriesHash(), text: "✨ Memories" }) : null,
+      access().can_write ? el("button", { class: "button", type: "button", onclick: () => openAlbumDialog(), text: "+ New album" }) : null,
+    ),
   );
   if (!albums.length) {
     setView(
@@ -1810,6 +1817,143 @@ function releaseWakeLock() {
   wakeLock = null;
 }
 
+// ---------------------------------------------------------------- memories
+const MAX_YEARS_BACK = 9999;
+
+function pad2(value) {
+  return String(value).padStart(2, "0");
+}
+
+// The viewer's own calendar day, as YYYY-MM-DD.
+function localDay(date) {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+}
+
+// Formats a YYYY-MM-DD day without moving it into another time zone.
+function formatDay(day, options) {
+  return new Date(`${day}T12:00:00Z`).toLocaleDateString(undefined, { timeZone: "UTC", ...options });
+}
+
+function yearsAgo(years) {
+  return years === 1 ? "1 year ago" : `${years} years ago`;
+}
+
+function isLeapYear(year) {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+// Whether a memory from `day` falls on `today`; 29 February counts on 28 February in other years.
+function onThisDay(day, today) {
+  const date = day.slice(5);
+  const now = today.slice(5);
+  return date === now || (date === "02-29" && now === "02-28" && !isLeapYear(Number(today.slice(0, 4))));
+}
+
+function memoryTile(item) {
+  const label = `${item.kind === "video" ? "Play video" : "View photo"} ${item.title} from ${item.album_title || "an album"}`;
+  return el(
+    "a",
+    { class: `tile memory ${item.kind}`, href: mediaHash(item.album, item.id), "aria-label": label, title: `${item.title} · ${item.album_title}`, "data-id": item.id },
+    item.has_thumb
+      ? el("img", { src: `/api/media/${encodeURIComponent(item.id)}/thumb`, alt: item.title, loading: "lazy" })
+      : el("span", { class: "placeholder", text: item.kind === "video" ? "🎬" : "🖼️" }),
+    item.kind === "video" ? el("span", { class: "play", "aria-hidden": "true", text: "▶" }) : null,
+  );
+}
+
+// One group per year, the most recent first.
+function memoryGroups(items, year, sameDay) {
+  const byYear = new Map();
+  for (const item of items) {
+    const itemYear = Number(item.memory_date.slice(0, 4));
+    if (!byYear.has(itemYear)) byYear.set(itemYear, []);
+    byYear.get(itemYear).push(item);
+  }
+  return [...byYear.entries()]
+    .sort((a, b) => b[0] - a[0])
+    .map(([itemYear, list]) => {
+      const when = sameDay
+        ? formatDay(list[0].memory_date, { day: "numeric", month: "long", year: "numeric" })
+        : formatDay(`${list[0].memory_date.slice(0, 7)}-01`, { month: "long", year: "numeric" });
+      return el(
+        "div",
+        { class: "memory-group", "data-years": String(year - itemYear) },
+        el("h3", {}, el("span", { text: yearsAgo(year - itemYear) }), el("span", { class: "muted", text: ` · ${when}` })),
+        el("div", { class: "media-grid" }, list.map(memoryTile)),
+      );
+    });
+}
+
+function yearsPicker(available, years) {
+  const input = el("input", { id: "memory-years", name: "years", type: "number", min: "1", max: String(MAX_YEARS_BACK), step: "1", inputmode: "numeric", value: years ? String(years) : "", placeholder: "Any" });
+  const chip = (value, text) =>
+    el("a", { class: `chip${value === years ? " active" : ""}`, href: memoriesHash(value), "aria-current": value === years ? "page" : null, text });
+  return el(
+    "div",
+    { class: "memory-years" },
+    el("nav", { class: "chips", "aria-label": "Years with memories" }, chip(null, "All years"), available.map((value) => chip(value, yearsAgo(value)))),
+    el(
+      "form",
+      {
+        class: "years-form",
+        onsubmit: (event) => {
+          event.preventDefault();
+          const value = Number(input.value);
+          if (input.value === "" || value === 0) location.hash = memoriesHash();
+          else if (Number.isInteger(value) && value >= 1 && value <= MAX_YEARS_BACK) location.hash = memoriesHash(value);
+          else toast(`Years back must be a whole number from 1 to ${MAX_YEARS_BACK}.`, "error");
+        },
+      },
+      el("label", { for: "memory-years", text: "Years back" }),
+      input,
+      el("button", { id: "memory-years-show", class: "button ghost", type: "submit", text: "Show" }),
+    ),
+  );
+}
+
+async function showMemories(years) {
+  const ticket = routeTicket;
+  loading();
+  const now = new Date();
+  const today = localDay(now);
+  const params = new URLSearchParams({ date: today, offset: String(-now.getTimezoneOffset()) });
+  const { items } = await api(`/api/memories?${params}`);
+  if (ticket !== routeTicket) return;
+  state.view = "memories";
+  const year = Number(today.slice(0, 4));
+  const age = (item) => year - Number(item.memory_date.slice(0, 4));
+  const available = [...new Set(items.map(age))].sort((a, b) => a - b);
+  const shown = years ? items.filter((item) => age(item) === years) : items;
+  const day = shown.filter((item) => onThisDay(item.memory_date, today));
+  const month = shown.filter((item) => !onThisDay(item.memory_date, today));
+  const dayName = formatDay(today, { day: "numeric", month: "long" });
+  const monthName = formatDay(today, { month: "long" });
+  const header = el(
+    "div",
+    { class: "view-header" },
+    el(
+      "div",
+      { class: "view-title" },
+      el("a", { class: "back", href: "#/", text: "‹ Albums" }),
+      el("h1", { text: years ? `Memories · ${yearsAgo(years)}` : "Memories" }),
+      el("p", { class: "muted", text: years ? `${dayName} and the rest of ${monthName} ${year - years}.` : `${dayName} and the rest of ${monthName} in earlier years.` }),
+    ),
+  );
+  const section = (id, title, list, sameDay, empty) =>
+    el(
+      "section",
+      { id, class: "memories", "aria-labelledby": `${id}-title` },
+      el("h2", { id: `${id}-title`, text: title }),
+      list.length ? memoryGroups(list, year, sameDay) : el("p", { class: "muted small", text: empty }),
+    );
+  setView(
+    header,
+    yearsPicker(available, years),
+    section("on-this-day", "On this day", day, true, years ? `Nothing from ${dayName} ${yearsAgo(years)}.` : `Nothing from ${dayName} in earlier years yet.`),
+    section("this-month", "This month", month, false, years ? `Nothing else from ${monthName} ${yearsAgo(years)}.` : `Nothing else from ${monthName} in earlier years yet.`),
+  );
+}
+
 // ------------------------------------------------------------- visitor log
 const auditFilters = { event: "", who: "" };
 
@@ -1983,6 +2127,7 @@ async function route() {
   const albumMatch = hash.match(/^\/album\/([^/]+)(?:\/([^/]+))?$/);
   const albumId = albumMatch ? decodePart(albumMatch[1]) : null;
   const mediaId = albumMatch && albumMatch[2] ? decodePart(albumMatch[2]) : null;
+  const memoriesMatch = hash.match(/^\/memories(?:\/([1-9]\d{0,3}))?$/);
   if (albumId && state.view === "album" && state.album && state.album.id === albumId) {
     // Same album: only the photo viewer follows the link (back, forward, reload of a deep link).
     state.pushedViewer = false;
@@ -2001,6 +2146,7 @@ async function route() {
       return;
     }
     if (albumId) await showAlbum(albumId);
+    else if (memoriesMatch) await showMemories(memoriesMatch[1] ? Number(memoriesMatch[1]) : null);
     else if (hash === "/audit") await showAudit();
     else await showAlbums();
   } catch (error) {

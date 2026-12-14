@@ -328,6 +328,61 @@ def test_upload_records_when_a_photo_was_taken(github: tuple[FakeGitHub, str], c
     assert [item["taken_at"] for item in items] == [SUMMER, None]
 
 
+def test_memories_show_this_month_in_earlier_years(client: TestClient) -> None:
+    sign_in(client, OWNER)
+    holidays = create_album(client, "Holidays")
+    winter = create_album(client, "Winter")
+    ids = {
+        name: upload(client, album, f"{name}.jpg", photo("JPEG", exif(date, None))).json()["id"]
+        for name, album, date in [
+            ("two-years", holidays, "2024:12:14 10:00:00"),
+            ("last-year", winter, "2025:12:03 08:00:00"),
+            ("july", holidays, "2025:07:14 09:00:00"),
+            ("this-year", winter, "2026:12:01 09:00:00"),
+        ]
+    }
+    # Filmed at 23:30 UTC: already the next day for a viewer one hour east of UTC.
+    clip = upload(client, winter, "clip.mp4", movie(datetime(2023, 12, 13, 23, 30, tzinfo=UTC))).json()["id"]
+
+    found = client.get("/api/memories", params={"date": "2026-12-14", "offset": 60})
+    assert found.status_code == 200, found.text
+    body = found.json()
+    assert body["date"] == "2026-12-14"
+    assert [(item["id"], item["memory_date"]) for item in body["items"]] == [
+        (clip, "2023-12-14"),
+        (ids["two-years"], "2024-12-14"),
+        (ids["last-year"], "2025-12-03"),
+    ]
+    assert [item["album_title"] for item in body["items"]] == ["Winter", "Holidays", "Winter"]
+    utc = client.get("/api/memories", params={"date": "2026-12-14"}).json()["items"]
+    assert utc[0]["memory_date"] == "2023-12-13"
+    assert client.get("/api/memories", params={"date": "2026-07-01"}).json()["items"][0]["id"] == ids["july"]
+    assert client.get("/api/memories", params={"date": "2026-12-14"}).headers["cache-control"] == "no-store"
+    assert client.get("/api/memories", params={"date": "14/12/2026"}).status_code == 422
+    assert client.get("/api/memories", params={"offset": 900}).status_code == 422
+    events = [e for e in client.get("/api/audit").json()["events"] if e["event"] == "view_memories"]
+    assert len(events) == 4 and events[0]["count"] == 3
+
+
+def test_memories_follow_repository_access(settings: Settings) -> None:
+    with make_client(settings) as guest:
+        assert guest.get("/api/memories").status_code == 401
+    with make_client(settings) as friend:
+        sign_in(friend, FRIEND)
+        assert friend.get("/api/memories", params={"date": "2026-12-14"}).json()["items"] == []
+
+
+def test_memory_dates_use_the_upload_time_without_a_date_taken() -> None:
+    uploaded = {"_created_at": "2025-12-31T23:30:00Z"}
+    assert store.memory_date(uploaded) == datetime(2025, 12, 31).date()
+    assert store.memory_date(uploaded, 60) == datetime(2026, 1, 1).date()
+    assert store.memory_date({**uploaded, "taken_at": "2024-07-14T18:32:05+02:00"}, -600).isoformat() == (
+        "2024-07-14"
+    )
+    assert store.memory_date({**uploaded, "taken_at": "garbage"}) == datetime(2025, 12, 31).date()
+    assert store.memory_date({}) is None
+
+
 def test_a_file_the_album_already_holds_is_not_stored_again(
     github: tuple[FakeGitHub, str], client: TestClient
 ) -> None:

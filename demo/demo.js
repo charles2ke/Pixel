@@ -452,6 +452,40 @@
     return { moved: items.length };
   }
 
+  // The day a photo or video counts on in memories, for a viewer `offset` minutes east of UTC:
+  // camera clock times keep their day; video (UTC) and upload times move into the viewer's zone.
+  function memoryDate(item, offset) {
+    const viewerDay = (value) => {
+      const time = Date.parse(value);
+      return Number.isNaN(time) ? null : new Date(time + offset * 60000).toISOString().slice(0, 10);
+    };
+    const taken = typeof item.taken_at === "string" ? item.taken_at : "";
+    if (/^\d{4}-\d{2}-\d{2}T/.test(taken) && !Number.isNaN(Date.parse(taken.endsWith("Z") ? taken : `${taken.slice(0, 19)}Z`))) {
+      return taken.endsWith("Z") ? viewerDay(taken) : taken.slice(0, 10);
+    }
+    return typeof item.created_at === "string" ? viewerDay(item.created_at) : null;
+  }
+
+  function memories({ query }) {
+    const offset = Number(query.get("offset") || 0);
+    if (!Number.isInteger(offset) || Math.abs(offset) > 14 * 60) throw new HttpError(422, "offset must be the viewer's UTC offset in minutes");
+    const asked = query.get("date");
+    const today = asked === null ? new Date(Date.now() + offset * 60000).toISOString().slice(0, 10) : asked;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(today) || new Date(`${today}T00:00:00Z`).toISOString().slice(0, 10) !== today) {
+      throw new HttpError(422, "date must look like YYYY-MM-DD");
+    }
+    const items = [];
+    for (const item of db.media.values()) {
+      const album = db.albums.get(item.album);
+      const day = album && memoryDate(item, offset);
+      if (!day || day.slice(5, 7) !== today.slice(5, 7) || day.slice(0, 4) >= today.slice(0, 4)) continue;
+      items.push({ ...publicMedia(item), memory_date: day, album_title: album.title });
+    }
+    items.sort((a, b) => (a.memory_date < b.memory_date ? -1 : a.memory_date > b.memory_date ? 1 : byId(a, b)));
+    record("view_memories", { count: items.length });
+    return { date: today, items };
+  }
+
   function readAudit({ query }) {
     if (!login || !access().is_admin) {
       record("access_denied", { need: "admin" });
@@ -496,6 +530,7 @@
     ["POST", /^\/api\/albums\/([^/]+)\/media\/delete$/, deleteMany],
     ["PATCH", /^\/api\/media\/([^/]+)$/, editMedia],
     ["DELETE", /^\/api\/media\/([^/]+)$/, deleteMedia],
+    ["GET", /^\/api\/memories$/, memories],
     ["GET", /^\/api\/audit$/, readAudit],
   ];
 

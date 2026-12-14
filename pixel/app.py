@@ -12,6 +12,7 @@ import time
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -41,6 +42,8 @@ CSRF_HEADER = "x-pixel"
 #: How long a prepared download of selected items stays valid.
 SELECTION_TTL = 600
 MAX_SELECTIONS = 256
+#: Largest UTC offset, in minutes, a viewer's clock can have (UTC+14:00).
+MAX_UTC_OFFSET = 14 * 60
 
 CSP = "; ".join(
     [
@@ -536,6 +539,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not request.headers.get("range"):
             record(request, who, "download", album=item.get("album"), media=item["_id"])
         return stream(request, who, item, "download")
+
+    # ----------------------------------------------------------- memories
+    @app.get("/api/memories")
+    def memories(request: Request, date: str | None = None, offset: int = 0) -> dict[str, Any]:
+        """Photos and videos from this month in earlier years, for the viewer's ``date`` and ``offset``."""
+        who = require_view(request, viewer(request))
+        if not -MAX_UTC_OFFSET <= offset <= MAX_UTC_OFFSET:
+            raise HTTPException(422, "offset must be the viewer's UTC offset in minutes")
+        if date is None:
+            today = (datetime.now(UTC) + timedelta(minutes=offset)).date()
+        else:
+            try:
+                today = datetime.strptime(date, "%Y-%m-%d").date()
+            except ValueError as exc:
+                raise HTTPException(422, "date must look like YYYY-MM-DD") from exc
+        items = store.memories(who.db, today, offset)
+        record(request, who, "view_memories", count=len(items))
+        return {"date": today.isoformat(), "items": items}
 
     # -------------------------------------------------------------- audit
     @app.get("/api/audit")

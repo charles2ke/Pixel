@@ -14,6 +14,9 @@ repository**, managed through [GitDb](https://github.com/charles2ke/GitDb).
   pinch, or plays the video (streamed with HTTP range requests, so seeking
   works). Albums and photos have links to share, and an album can play as a
   slideshow.
+* **Memories** bring back the photos and videos taken *on this day* and *this
+  month* in earlier years, across all albums — or only those from any number of
+  years back.
 * **Organise from the browser:** edit albums, give photos a title and caption,
   pick the album cover, and select many photos at once to move them to another
   album, delete them or download them as one ZIP file.
@@ -55,6 +58,14 @@ collaborators with *Read* access. To share with everyone: make it public.
   without a date taken (see [Supported files](#supported-files)) count from
   when they were uploaded. Camera dates without a time zone are treated as UTC
   for sorting, so their order is the same for every viewer.
+* **Memories (✨ on the albums page):** *On this day* shows what was taken on
+  today's date in earlier years, *This month* the rest of this month in earlier
+  years, each grouped by how many years ago. Pick *1 year ago*, *2 years ago*,
+  … or type any number into *Years back* to see only that year
+  (`#/memories/<years>` links straight to it). Items count on the day they
+  were taken (as the camera's clock showed it; videos in your time zone), or
+  were uploaded when they have no date taken. A photo from 29 February shows
+  on 28 February in other years. Tapping a memory opens it in its album.
 * **Select:** tap or click photos (Shift-click selects a range, *Select all*
   everything) to download them as one ZIP file or, with write access, move them
   to another album or delete them. Esc leaves select mode.
@@ -213,6 +224,8 @@ MOV, M4V, 3GP). GIF and WebM files carry no such date.
 * A ZIP of a selection holds at most 500 photos and videos; *Download all*
   has no limit. ZIP files are streamed while the originals are read from
   GitHub and are not compressed further (photos and videos already are).
+* Memories read the details of every photo and video in the repository, so
+  they take longer to open than an album in a very large collection.
 * A filtered visitor-log page looks through at most 1,000 events; *Load older*
   continues from there.
 * Photos and videos uploaded before pixel read dates taken have none, so they
