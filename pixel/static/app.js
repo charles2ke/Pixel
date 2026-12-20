@@ -39,6 +39,7 @@ const AUDIT_EVENTS = [
   "sign_in",
   "sign_in_failed",
   "sign_in_denied",
+  "sign_in_throttled",
   "sign_out",
   "view_album",
   "view_media",

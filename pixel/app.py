@@ -5,6 +5,7 @@ Run with ``PIXEL_REPO=owner/name uvicorn pixel.app:app``. See README.md.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import secrets
 import threading
@@ -15,7 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import Body, Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
@@ -36,7 +37,7 @@ from . import archive, store
 from .audit import AuditLog
 from .config import Settings
 from .github import Access, current_user, open_raw, repository_access
-from .sessions import COOKIE, Session, SessionStore
+from .sessions import COOKIE, LoginThrottle, Session, SessionStore
 
 STATIC = Path(__file__).with_name("static")
 CSRF_HEADER = "x-pixel"
@@ -63,7 +64,55 @@ CSP = "; ".join(
     ]
 )
 
+PERMISSIONS_POLICY = ", ".join(
+    f"{feature}=()"
+    for feature in (
+        "accelerometer",
+        "browsing-topics",
+        "camera",
+        "display-capture",
+        "geolocation",
+        "gyroscope",
+        "interest-cohort",
+        "magnetometer",
+        "microphone",
+        "payment",
+        "usb",
+    )
+)
+#: Keep personal albums out of search engines, whatever the repository's visibility.
+ROBOTS = "User-agent: *\nDisallow: /\n"
+HSTS = "max-age=31536000"
+
 log = logging.getLogger("pixel")
+
+
+def anonymize_ip(address: str | None) -> str | None:
+    """Keep only the network of an IP address (IPv4 /24, IPv6 /48)."""
+    if not address:
+        return address
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return address
+    prefix = 24 if ip.version == 4 else 48
+    return str(ipaddress.ip_network(f"{ip}/{prefix}", strict=False).network_address)
+
+
+def strip_referrer(referrer: str | None) -> str | None:
+    """Keep only the origin and path of a referrer; queries and fragments can hold private data."""
+    if not referrer:
+        return None
+    try:
+        parts = urlsplit(referrer)
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return None
+    host = parts.hostname or ""
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    return f"{parts.scheme}://{host}{parts.path}"
 
 
 @dataclass
@@ -84,6 +133,7 @@ class Viewer:
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     sessions = SessionStore(settings.session_idle_seconds, settings.session_max_seconds)
+    login_throttle = LoginThrottle()
     audit_log = AuditLog(settings)
     anonymous_db = store.open_db(settings, None)
     anonymous_client = GitHubClient(None, api_url=settings.api_url)
@@ -111,15 +161,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if settings.trust_proxy:
             forwarded = request.headers.get("x-forwarded-for")
             if forwarded:
-                return forwarded.split(",")[0].strip()
+                # The trusted proxy appends the address it saw; earlier entries
+                # come from the visitor and could be forged.
+                return forwarded.split(",")[-1].strip() or None
         return request.client.host if request.client else None
+
+    def is_https(request: Request) -> bool:
+        forwarded_proto = (
+            request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+            if settings.trust_proxy
+            else ""
+        )
+        return forwarded_proto == "https" or (not forwarded_proto and request.url.scheme == "https")
 
     def record(request: Request, viewer: Viewer | None, event: str, **fields: Any) -> None:
         audit_log.record(
             event,
             at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             login=viewer.login if viewer else None,
-            ip=client_ip(request),
+            ip=anonymize_ip(client_ip(request)) if settings.audit_anonymize_ip else client_ip(request),
             user_agent=request.headers.get("user-agent"),
             path=request.url.path,
             **fields,
@@ -282,7 +342,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers.setdefault("X-Frame-Options", "DENY")
-        response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        response.headers.setdefault("Permissions-Policy", PERMISSIONS_POLICY)
+        response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+        response.headers.setdefault("Cross-Origin-Resource-Policy", "same-origin")
+        response.headers.setdefault("X-Robots-Tag", "noindex, nofollow, noarchive")
+        if is_https(request):
+            response.headers.setdefault("Strict-Transport-Security", HSTS)
         if request.url.path.startswith("/api/") and "Cache-Control" not in response.headers:
             response.headers["Cache-Control"] = "no-store"
         return response
@@ -315,7 +380,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def get_session(request: Request, visit: bool = False) -> dict[str, Any]:
         who = viewer(request)
         if visit:
-            record(request, who, "visit", referrer=request.headers.get("referer"))
+            record(request, who, "visit", referrer=strip_referrer(request.headers.get("referer")))
         return {
             "repo": settings.repo,
             "signed_in": who.session is not None,
@@ -338,34 +403,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ):
             raise HTTPException(422, "paste a GitHub token")
         token = token.strip()
+        address = client_ip(request)
+        wait = login_throttle.retry_after(address)
+        if wait:
+            record(request, None, "sign_in_throttled")
+            raise HTTPException(
+                429, "Too many failed sign-ins. Try again later.", headers={"Retry-After": str(wait)}
+            )
         db = store.open_db(settings, token)
         try:
             user = current_user(db.client)
         except AuthError as exc:
             db.close()
+            login_throttle.failed(address)
             record(request, None, "sign_in_failed")
             raise HTTPException(401, "GitHub did not accept this token.") from exc
         access = repository_access(db.client, settings.repo)
         if not access.can_view:
             db.close()
+            login_throttle.failed(address)
             record(request, None, "sign_in_denied", attempted_login=user["login"])
             raise HTTPException(403, f"@{user['login']} has no access to {settings.repo}.")
+        login_throttle.succeeded(address)
+        # A new session id on every sign-in; the previous session ends.
+        sessions.drop(request.cookies.get(COOKIE))
         session = sessions.create(token, user["login"], user.get("avatar_url"), db, access)
-        forwarded_proto = (
-            request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
-            if settings.trust_proxy
-            else ""
-        )
         response.set_cookie(
             COOKIE,
             session.sid,
             httponly=True,
             samesite="strict",
-            secure=(
-                settings.cookie_secure
-                if settings.cookie_secure is not None
-                else forwarded_proto == "https" or (not forwarded_proto and request.url.scheme == "https")
-            ),
+            secure=settings.cookie_secure if settings.cookie_secure is not None else is_https(request),
             max_age=settings.session_max_seconds,
             path="/",
         )
@@ -608,6 +676,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/apple-touch-icon.png", include_in_schema=False)
     def apple_touch_icon() -> FileResponse:
         return FileResponse(STATIC / "icons" / "apple-touch-icon.png")
+
+    @app.get("/robots.txt", include_in_schema=False)
+    def robots() -> Response:
+        return Response(ROBOTS, media_type="text/plain")
 
     @app.get("/favicon.ico", include_in_schema=False)
     def favicon() -> FileResponse:

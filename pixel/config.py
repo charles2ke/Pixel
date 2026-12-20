@@ -37,6 +37,8 @@ class Settings:
     #: ever used to append audit events, never to read photos or videos.
     audit_token: str | None = field(default=None, repr=False)
     audit_flush_seconds: float = 10.0
+    #: Store only the network part of visitor IP addresses in the audit log.
+    audit_anonymize_ip: bool = False
     #: Trust ``X-Forwarded-For`` for the visitor address (behind a proxy).
     trust_proxy: bool = False
     #: Force the ``Secure`` cookie flag (otherwise derived from the request scheme).
@@ -70,6 +72,7 @@ class Settings:
             audit_branch=env.get("PIXEL_AUDIT_BRANCH", "").strip() or None,
             audit_token=env.get("PIXEL_AUDIT_TOKEN", "").strip() or None,
             audit_flush_seconds=float(env.get("PIXEL_AUDIT_FLUSH_SECONDS", "10")),
+            audit_anonymize_ip=_flag(env.get("PIXEL_AUDIT_ANONYMIZE_IP"), False),
             trust_proxy=_flag(env.get("PIXEL_TRUST_PROXY"), False),
             cookie_secure=None if secure in (None, "") else _flag(secure, True),
         )

@@ -12,6 +12,8 @@ from gitdb import GitDb
 from .github import Access
 
 COOKIE = "pixel_session"
+#: Most sessions kept in memory; the oldest are signed out beyond this.
+MAX_SESSIONS = 10_000
 
 
 @dataclass
@@ -38,6 +40,8 @@ class SessionStore:
         session = Session(secrets.token_urlsafe(32), token, login, avatar_url, db, access)
         with self._lock:
             self._expire()
+            while len(self._sessions) >= MAX_SESSIONS:
+                self._drop(next(iter(self._sessions)))
             self._sessions[session.sid] = session
         return session
 
@@ -71,3 +75,45 @@ class SessionStore:
         for sid, session in list(self._sessions.items()):
             if now - session.last_seen > self.idle_seconds or now - session.created > self.max_seconds:
                 self._drop(sid)
+
+
+class LoginThrottle:
+    """Count failed sign-ins per client address and refuse more after ``limit``.
+
+    Each attempt costs GitHub API requests, so this also keeps one visitor from
+    exhausting the server's rate limit or guessing tokens.
+    """
+
+    def __init__(self, limit: int = 10, window_seconds: int = 15 * 60, max_clients: int = 10_000) -> None:
+        self.limit = limit
+        self.window_seconds = window_seconds
+        self.max_clients = max_clients
+        self._failures: dict[str, list[float]] = {}
+        self._lock = threading.Lock()
+
+    def retry_after(self, client: str | None) -> int:
+        """Seconds until ``client`` may try again, or 0 when it may now."""
+        now = time.monotonic()
+        with self._lock:
+            recent = self._recent(client or "", now)
+            if len(recent) < self.limit:
+                return 0
+            return max(1, int(recent[0] + self.window_seconds - now) + 1)
+
+    def failed(self, client: str | None) -> None:
+        now = time.monotonic()
+        with self._lock:
+            key = client or ""
+            recent = self._recent(key, now)
+            recent.append(now)
+            self._failures.pop(key, None)
+            while len(self._failures) >= self.max_clients:
+                del self._failures[next(iter(self._failures))]
+            self._failures[key] = recent[-self.limit :]
+
+    def succeeded(self, client: str | None) -> None:
+        with self._lock:
+            self._failures.pop(client or "", None)
+
+    def _recent(self, key: str, now: float) -> list[float]:
+        return [at for at in self._failures.get(key, []) if now - at < self.window_seconds]
