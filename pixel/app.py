@@ -416,7 +416,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             login_throttle.failed(address)
             record(request, None, "sign_in_failed")
             raise HTTPException(401, "GitHub did not accept this token.") from exc
-        access = repository_access(db.client, settings.repo)
+        try:
+            access = repository_access(db.client, settings.repo)
+        except AuthError:
+            db.close()
+            login_throttle.failed(address)
+            record(request, None, "sign_in_denied", attempted_login=user["login"])
+            raise
         if not access.can_view:
             db.close()
             login_throttle.failed(address)
