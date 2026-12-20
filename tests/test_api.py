@@ -18,7 +18,7 @@ from PIL import Image
 
 from pixel import archive as archive_names
 from pixel import metadata, store
-from pixel.app import GitDbError, create_app
+from pixel.app import GitDbError, create_app, strip_referrer
 from pixel.audit import AuditLog
 from pixel.config import Settings
 from pixel.github import commit_files, repository_access
@@ -959,6 +959,15 @@ def test_audit_keeps_the_proxy_address_and_only_the_referrer_origin_and_path(set
         visit = next(e for e in client.get("/api/audit").json()["events"] if e["event"] == "visit")
     assert visit["ip"] == "198.51.100.7"
     assert visit["referrer"] == "https://example.com/page"
+
+
+def test_referrers_lose_credentials_queries_and_fragments() -> None:
+    userinfo = "me:" + "pw" + "@"
+    assert strip_referrer(f"https://{userinfo}example.com:8443/a?q=1#f") == "https://example.com:8443/a"
+    assert strip_referrer("http://[::1]:8080/p?x") == "http://[::1]:8080/p"
+    assert strip_referrer("http://a:99999/x") == "http://a:99999/x"
+    assert strip_referrer("javascript:alert(1)") is None
+    assert strip_referrer(None) is None
 
 
 def test_audit_can_anonymize_ip_addresses(settings: Settings) -> None:

@@ -107,11 +107,9 @@ def strip_referrer(referrer: str | None) -> str | None:
         parts = urlsplit(referrer)
     except ValueError:
         return None
-    if parts.scheme not in ("http", "https") or not parts.netloc:
+    host = parts.netloc.rpartition("@")[2]  # drop any user:password
+    if parts.scheme not in ("http", "https") or not host:
         return None
-    host = parts.hostname or ""
-    if parts.port:
-        host = f"{host}:{parts.port}"
     return f"{parts.scheme}://{host}{parts.path}"
 
 
