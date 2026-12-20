@@ -422,7 +422,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             login_throttle.failed(address)
             record(request, None, "sign_in_denied", attempted_login=user["login"])
             raise HTTPException(403, f"@{user['login']} has no access to {settings.repo}.")
-        login_throttle.succeeded(address)
         # A new session id on every sign-in; the previous session ends.
         sessions.drop(request.cookies.get(COOKIE))
         session = sessions.create(token, user["login"], user.get("avatar_url"), db, access)
