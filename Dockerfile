@@ -16,4 +16,4 @@ ENV PORT=8000
 EXPOSE 8000
 
 # A single worker: sessions are kept in memory and writes are serialised in-process.
-CMD ["sh", "-c", "exec uvicorn pixel.app:app --host 0.0.0.0 --port ${PORT} --workers 1"]
+CMD ["sh", "-c", "exec uvicorn pixel.app:app --host 0.0.0.0 --port ${PORT} --workers 1 --no-server-header"]

@@ -40,9 +40,16 @@ Visitors sign in by pasting a GitHub token (a fine-grained personal access
 token scoped to the data repository with **Contents: read** — or read and
 write for uploaders). The token stays on the server in an in-memory session
 (HttpOnly, SameSite=Strict cookie); it is never stored in the repo and never
-sent back to the browser. Permissions are re-checked with GitHub every five
+sent back to the browser. Signing in again starts a new session and ends the
+previous one. Permissions are re-checked with GitHub every five
 minutes, so removing a collaborator or making the repo private takes effect
-without restarting pixel.
+without restarting pixel. After 10 failed sign-ins in 15 minutes, a visitor's
+address has to wait before trying again.
+
+Every response carries a strict Content Security Policy and other security
+headers (no framing, no referrer, `same-origin` cross-origin policies, HSTS
+over HTTPS), and pixel asks search engines not to index it (`robots.txt` and
+`X-Robots-Tag`), even when the repository is public.
 
 To share with family: make the data repository private and invite them as
 collaborators with *Read* access. To share with everyone: make it public.
@@ -106,7 +113,9 @@ media/<album>/<id>.thumb.jpg
 
 The audit log is stored in `data/audit/…` of `PIXEL_AUDIT_REPO`, which must be a
 separate repository (pixel refuses to start otherwise) so album viewers cannot
-read visitors' IP addresses.
+read visitors' IP addresses. Only the origin and path of a visitor's referrer
+are recorded, never its query or fragment. Set `PIXEL_AUDIT_ANONYMIZE_IP=1` to
+keep only the network part of IP addresses (IPv4 /24, IPv6 /48).
 
 ## Setup
 
@@ -181,7 +190,8 @@ behind HTTPS and set `PIXEL_TRUST_PROXY=1` when a proxy terminates TLS.
 | `PIXEL_AUDIT_BRANCH` | `PIXEL_BRANCH` | Branch for the audit log |
 | `PIXEL_AUDIT_TOKEN` | *(none)* | Token used to write audit entries; without it events only go to the server log |
 | `PIXEL_AUDIT_FLUSH_SECONDS` | `10` | How often buffered audit events are committed |
-| `PIXEL_TRUST_PROXY` | `0` | Use `X-Forwarded-For` / `X-Forwarded-Proto` from a reverse proxy |
+| `PIXEL_AUDIT_ANONYMIZE_IP` | `0` | Audit only the network part of IP addresses (IPv4 /24, IPv6 /48) |
+| `PIXEL_TRUST_PROXY` | `0` | Use `X-Forwarded-For` / `X-Forwarded-Proto` from a single reverse proxy (the last `X-Forwarded-For` address is the visitor's) |
 | `PIXEL_COOKIE_SECURE` | auto | Force the `Secure` cookie flag on/off (auto = on for HTTPS) |
 | `PIXEL_API_URL`, `PIXEL_RAW_URL` | GitHub | Override GitHub endpoints (used by the tests) |
 

@@ -18,10 +18,11 @@ from PIL import Image
 
 from pixel import archive as archive_names
 from pixel import metadata, store
-from pixel.app import GitDbError, create_app
+from pixel.app import GitDbError, create_app, strip_referrer
 from pixel.audit import AuditLog
 from pixel.config import Settings
 from pixel.github import commit_files, repository_access
+from pixel.sessions import LoginThrottle
 from tests.conftest import (
     AUDIT_REPO,
     DATA_REPO,
@@ -145,6 +146,110 @@ def test_trusted_proxy_falls_back_to_direct_https_for_session_cookie(settings: S
     ) as client:
         response = client.post("/api/login", json={"token": OWNER})
     assert "Secure" in response.headers["set-cookie"]
+
+
+def test_signing_in_again_replaces_the_previous_session(client: TestClient) -> None:
+    sign_in(client, OWNER)
+    old = client.cookies.get("pixel_session")
+    sign_in(client, FRIEND)
+    new = client.cookies.get("pixel_session")
+    assert old and new and old != new
+    for sid, signed_in in ((old, False), (new, True)):
+        response = client.get("/api/session", headers={"Cookie": f"pixel_session={sid}"})
+        assert response.json()["signed_in"] is signed_in
+
+
+def test_failed_sign_ins_are_throttled_per_client(settings: Settings) -> None:
+    with make_client(replace(settings, trust_proxy=True)) as client:
+        attacker = {"X-Forwarded-For": "198.51.100.7"}
+        for _ in range(5):
+            assert client.post("/api/login", json={"token": "nope"}, headers=attacker).status_code == 401
+            denied = client.post("/api/login", json={"token": STRANGER}, headers=attacker)
+            assert denied.status_code == 403
+        throttled = client.post("/api/login", json={"token": OWNER}, headers=attacker)
+        assert throttled.status_code == 429
+        assert int(throttled.headers["retry-after"]) > 0
+        # A forged leading address does not escape the limit.
+        forged = {"X-Forwarded-For": "203.0.113.9, 198.51.100.7"}
+        assert client.post("/api/login", json={"token": OWNER}, headers=forged).status_code == 429
+        other = {"X-Forwarded-For": "192.0.2.1"}
+        assert client.post("/api/login", json={"token": OWNER}, headers=other).status_code == 200
+        events = client.get("/api/audit").json()["events"]
+    assert "sign_in_throttled" in [event["event"] for event in events]
+
+
+@pytest.mark.parametrize("outcome", ["failure", "success", "error"])
+def test_in_flight_sign_in_reserves_last_attempt(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    from pixel.app import current_user
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocked_user(github_client):
+        entered.set()
+        assert release.wait(timeout=10)
+        if outcome == "error":
+            raise RuntimeError("unexpected error")
+        return current_user(github_client)
+
+    with make_client(settings) as client:
+        for _ in range(9):
+            assert client.post("/api/login", json={"token": "nope"}).status_code == 401
+        monkeypatch.setattr("pixel.app.current_user", blocked_user)
+        token = OWNER if outcome == "success" else "nope"
+        with ThreadPoolExecutor(max_workers=21) as pool:
+            pending = pool.submit(client.post, "/api/login", json={"token": token})
+            try:
+                assert entered.wait(timeout=10)
+                requests = [pool.submit(client.post, "/api/login", json={"token": "nope"}) for _ in range(20)]
+                assert all(request.result(timeout=10).status_code == 429 for request in requests)
+            finally:
+                release.set()
+            if outcome == "error":
+                with pytest.raises(RuntimeError, match="unexpected error"):
+                    pending.result(timeout=10)
+            else:
+                assert pending.result(timeout=10).status_code == (401 if outcome == "failure" else 200)
+        monkeypatch.setattr("pixel.app.current_user", current_user)
+        expected = 429 if outcome == "failure" else 200
+        assert client.post("/api/login", json={"token": OWNER}).status_code == expected
+
+
+def test_throttle_does_not_evict_in_flight_clients(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr("pixel.sessions.time.monotonic", lambda: now[0])
+    throttle = LoginThrottle(limit=2, window_seconds=10, max_clients=1)
+    assert throttle.reserve("first") == 0
+    throttle.finish("first", failed=True)
+    assert throttle.reserve("first") == 0
+    assert throttle.reserve("first") > 0
+    assert throttle.reserve("second") > 0
+    now[0] = 11
+    assert throttle.reserve("second") > 0
+    throttle.finish("first", failed=False)
+    assert throttle.reserve("second") == 0
+    throttle.finish("second", failed=False)
+    assert throttle.reserve("first") == 0
+    throttle.finish("first", failed=False)
+
+
+def test_security_headers_are_set(settings: Settings) -> None:
+    with make_client(settings) as client:
+        response = client.get("/api/session")
+        assert response.headers["x-frame-options"] == "DENY"
+        assert response.headers["cross-origin-opener-policy"] == "same-origin"
+        assert response.headers["cross-origin-resource-policy"] == "same-origin"
+        assert "noindex" in response.headers["x-robots-tag"]
+        assert "geolocation=()" in response.headers["permissions-policy"]
+        assert "browsing-topics=()" in response.headers["permissions-policy"]
+        assert response.headers["cache-control"] == "no-store"
+        assert "strict-transport-security" not in response.headers
+        robots = client.get("/robots.txt")
+        assert robots.status_code == 200 and "Disallow: /" in robots.text
+    with TestClient(create_app(settings), base_url="https://testserver") as secure:
+        assert "max-age=" in secure.get("/").headers["strict-transport-security"]
 
 
 def test_anonymous_permissions_use_the_configured_ttl(
@@ -897,6 +1002,45 @@ def test_visitors_are_audited_to_the_audit_repository(
     audit_files = [path for path in state.files(AUDIT_REPO) if path.startswith("data/audit/")]
     assert len(audit_files) == len(events)
     assert not any(path.startswith("data/audit") for path in state.files(DATA_REPO))
+
+
+def test_audit_keeps_the_proxy_address_and_only_the_referrer_origin_and_path(settings: Settings) -> None:
+    with make_client(replace(settings, trust_proxy=True)) as client:
+        client.get(
+            "/api/session?visit=1",
+            headers={
+                "X-Forwarded-For": "203.0.113.9, 198.51.100.7",
+                "Referer": "https://example.com/page?secret=1#frag",
+            },
+        )
+        sign_in(client, OWNER)
+        visit = next(e for e in client.get("/api/audit").json()["events"] if e["event"] == "visit")
+    assert visit["ip"] == "198.51.100.7"
+    assert visit["referrer"] == "https://example.com/page"
+
+
+def test_referrers_lose_credentials_queries_and_fragments() -> None:
+    userinfo = "me:" + "pw" + "@"
+    assert strip_referrer(f"https://{userinfo}example.com:8443/a?q=1#f") == "https://example.com:8443/a"
+    assert strip_referrer("http://[::1]:8080/p?x") == "http://[::1]:8080/p"
+    assert strip_referrer("http://a:99999/x") == "http://a:99999/x"
+    assert strip_referrer("javascript:alert(1)") is None
+    assert strip_referrer(None) is None
+
+
+def test_audit_can_anonymize_ip_addresses(settings: Settings) -> None:
+    with make_client(replace(settings, trust_proxy=True, audit_anonymize_ip=True)) as client:
+        client.get("/api/session?visit=1", headers={"X-Forwarded-For": "198.51.100.7"})
+        client.get("/api/session?visit=1", headers={"X-Forwarded-For": "2001:db8:1:2::5"})
+        sign_in(client, OWNER)
+        ips = [e["ip"] for e in client.get("/api/audit").json()["events"] if e["event"] == "visit"]
+    assert sorted(ips) == ["198.51.100.0", "2001:db8:1::"]
+
+
+def test_anonymize_ip_setting_is_read_from_the_environment() -> None:
+    env = {"PIXEL_REPO": DATA_REPO, "PIXEL_AUDIT_ANONYMIZE_IP": "1"}
+    assert Settings.from_env(env).audit_anonymize_ip is True
+    assert Settings.from_env({"PIXEL_REPO": DATA_REPO}).audit_anonymize_ip is False
 
 
 def test_only_admins_can_read_the_audit_log(client: TestClient) -> None:
