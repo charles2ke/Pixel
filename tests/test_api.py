@@ -22,6 +22,7 @@ from pixel.app import GitDbError, create_app, strip_referrer
 from pixel.audit import AuditLog
 from pixel.config import Settings
 from pixel.github import commit_files, repository_access
+from pixel.sessions import LoginThrottle
 from tests.conftest import (
     AUDIT_REPO,
     DATA_REPO,
@@ -175,6 +176,63 @@ def test_failed_sign_ins_are_throttled_per_client(settings: Settings) -> None:
         assert client.post("/api/login", json={"token": OWNER}, headers=other).status_code == 200
         events = client.get("/api/audit").json()["events"]
     assert "sign_in_throttled" in [event["event"] for event in events]
+
+
+@pytest.mark.parametrize("outcome", ["failure", "success", "error"])
+def test_in_flight_sign_in_reserves_last_attempt(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    from pixel.app import current_user
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocked_user(github_client):
+        entered.set()
+        assert release.wait(timeout=10)
+        if outcome == "error":
+            raise RuntimeError("unexpected error")
+        return current_user(github_client)
+
+    with make_client(settings) as client:
+        for _ in range(9):
+            assert client.post("/api/login", json={"token": "nope"}).status_code == 401
+        monkeypatch.setattr("pixel.app.current_user", blocked_user)
+        token = OWNER if outcome == "success" else "nope"
+        with ThreadPoolExecutor(max_workers=21) as pool:
+            pending = pool.submit(client.post, "/api/login", json={"token": token})
+            try:
+                assert entered.wait(timeout=10)
+                requests = [pool.submit(client.post, "/api/login", json={"token": "nope"}) for _ in range(20)]
+                assert all(request.result(timeout=10).status_code == 429 for request in requests)
+            finally:
+                release.set()
+            if outcome == "error":
+                with pytest.raises(RuntimeError, match="unexpected error"):
+                    pending.result(timeout=10)
+            else:
+                assert pending.result(timeout=10).status_code == (401 if outcome == "failure" else 200)
+        monkeypatch.setattr("pixel.app.current_user", current_user)
+        expected = 429 if outcome == "failure" else 200
+        assert client.post("/api/login", json={"token": OWNER}).status_code == expected
+
+
+def test_throttle_does_not_evict_in_flight_clients(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr("pixel.sessions.time.monotonic", lambda: now[0])
+    throttle = LoginThrottle(limit=2, window_seconds=10, max_clients=1)
+    assert throttle.reserve("first") == 0
+    throttle.finish("first", failed=True)
+    assert throttle.reserve("first") == 0
+    assert throttle.reserve("first") > 0
+    assert throttle.reserve("second") > 0
+    now[0] = 11
+    assert throttle.reserve("second") > 0
+    throttle.finish("first", failed=False)
+    assert throttle.reserve("second") == 0
+    throttle.finish("second", failed=False)
+    assert throttle.reserve("first") == 0
+    throttle.finish("first", failed=False)
 
 
 def test_security_headers_are_set(settings: Settings) -> None:

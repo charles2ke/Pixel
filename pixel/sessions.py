@@ -89,31 +89,45 @@ class LoginThrottle:
         self.window_seconds = window_seconds
         self.max_clients = max_clients
         self._failures: dict[str, list[float]] = {}
+        self._pending: dict[str, int] = {}
         self._lock = threading.Lock()
 
-    def retry_after(self, client: str | None) -> int:
-        """Seconds until ``client`` may try again, or 0 when it may now."""
-        now = time.monotonic()
+    def reserve(self, client: str | None) -> int:
+        """Reserve an attempt, or return the number of seconds before retrying."""
         with self._lock:
-            recent = self._recent(client or "", now)
-            if len(recent) < self.limit:
-                return 0
-            return max(1, int(recent[0] + self.window_seconds - now) + 1)
-
-    def failed(self, client: str | None) -> None:
-        now = time.monotonic()
-        with self._lock:
+            now = time.monotonic()
             key = client or ""
             recent = self._recent(key, now)
-            recent.append(now)
-            self._failures.pop(key, None)
-            while len(self._failures) >= self.max_clients:
-                del self._failures[next(iter(self._failures))]
-            self._failures[key] = recent[-self.limit :]
+            pending = self._pending.get(key, 0)
+            if len(recent) + pending >= self.limit:
+                if pending:
+                    return 1
+                return max(1, int(recent[0] + self.window_seconds - now) + 1)
+            if key not in self._failures:
+                while len(self._failures) >= self.max_clients:
+                    evict = next((k for k in self._failures if k not in self._pending), None)
+                    if evict is None:
+                        return 1
+                    del self._failures[evict]
+            self._failures[key] = recent
+            self._pending[key] = pending + 1
+            return 0
 
-    def succeeded(self, client: str | None) -> None:
+    def finish(self, client: str | None, *, failed: bool) -> None:
         with self._lock:
-            self._failures.pop(client or "", None)
+            key = client or ""
+            self._pending[key] -= 1
+            if not self._pending[key]:
+                del self._pending[key]
+            now = time.monotonic()
+            recent = self._recent(key, now)
+            if failed:
+                recent.append(now)
+                self._failures.pop(key, None)
+            if recent or key in self._pending:
+                self._failures[key] = recent
+            else:
+                self._failures.pop(key, None)
 
     def _recent(self, key: str, now: float) -> list[float]:
         return [at for at in self._failures.get(key, []) if now - at < self.window_seconds]

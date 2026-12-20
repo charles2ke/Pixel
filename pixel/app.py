@@ -402,49 +402,53 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(422, "paste a GitHub token")
         token = token.strip()
         address = client_ip(request)
-        wait = login_throttle.retry_after(address)
+        wait = login_throttle.reserve(address)
         if wait:
             record(request, None, "sign_in_throttled")
             raise HTTPException(
                 429, "Too many failed sign-ins. Try again later.", headers={"Retry-After": str(wait)}
             )
-        db = store.open_db(settings, token)
+        failed = False
         try:
-            user = current_user(db.client)
-        except AuthError as exc:
-            db.close()
-            login_throttle.failed(address)
-            record(request, None, "sign_in_failed")
-            raise HTTPException(401, "GitHub did not accept this token.") from exc
-        try:
-            access = repository_access(db.client, settings.repo)
-        except AuthError:
-            db.close()
-            login_throttle.failed(address)
-            record(request, None, "sign_in_denied", attempted_login=user["login"])
-            raise
-        if not access.can_view:
-            db.close()
-            login_throttle.failed(address)
-            record(request, None, "sign_in_denied", attempted_login=user["login"])
-            raise HTTPException(403, f"@{user['login']} has no access to {settings.repo}.")
-        # A new session id on every sign-in; the previous session ends.
-        sessions.drop(request.cookies.get(COOKIE))
-        session = sessions.create(token, user["login"], user.get("avatar_url"), db, access)
-        response.set_cookie(
-            COOKIE,
-            session.sid,
-            httponly=True,
-            samesite="strict",
-            secure=settings.cookie_secure if settings.cookie_secure is not None else is_https(request),
-            max_age=settings.session_max_seconds,
-            path="/",
-        )
-        record(request, Viewer(session, access, db), "sign_in")
-        return {
-            "user": {"login": session.login, "avatar_url": session.avatar_url},
-            "access": access.as_dict(),
-        }
+            db = store.open_db(settings, token)
+            try:
+                user = current_user(db.client)
+            except AuthError as exc:
+                failed = True
+                db.close()
+                record(request, None, "sign_in_failed")
+                raise HTTPException(401, "GitHub did not accept this token.") from exc
+            try:
+                access = repository_access(db.client, settings.repo)
+            except AuthError:
+                failed = True
+                db.close()
+                record(request, None, "sign_in_denied", attempted_login=user["login"])
+                raise
+            if not access.can_view:
+                failed = True
+                db.close()
+                record(request, None, "sign_in_denied", attempted_login=user["login"])
+                raise HTTPException(403, f"@{user['login']} has no access to {settings.repo}.")
+            # A new session id on every sign-in; the previous session ends.
+            sessions.drop(request.cookies.get(COOKIE))
+            session = sessions.create(token, user["login"], user.get("avatar_url"), db, access)
+            response.set_cookie(
+                COOKIE,
+                session.sid,
+                httponly=True,
+                samesite="strict",
+                secure=settings.cookie_secure if settings.cookie_secure is not None else is_https(request),
+                max_age=settings.session_max_seconds,
+                path="/",
+            )
+            record(request, Viewer(session, access, db), "sign_in")
+            return {
+                "user": {"login": session.login, "avatar_url": session.avatar_url},
+                "access": access.as_dict(),
+            }
+        finally:
+            login_throttle.finish(address, failed=failed)
 
     @app.post("/api/logout", dependencies=[Depends(csrf)])
     def logout(request: Request, response: Response) -> dict[str, bool]:
