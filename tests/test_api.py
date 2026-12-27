@@ -39,6 +39,33 @@ from tests.fake_github import FakeGitHub, ServerThread
 SUMMER = "2024-07-14T18:32:05+02:00"
 
 
+@pytest.mark.parametrize("value", ["0", "-1", "101", "1.5", "invalid"])
+def test_invalid_upload_limit_is_rejected(value: str) -> None:
+    with pytest.raises(RuntimeError, match="PIXEL_MAX_UPLOAD_MB"):
+        Settings.from_env({"PIXEL_REPO": DATA_REPO, "PIXEL_MAX_UPLOAD_MB": value})
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf", "invalid"])
+def test_invalid_audit_interval_is_rejected(value: str) -> None:
+    with pytest.raises(RuntimeError, match="PIXEL_AUDIT_FLUSH_SECONDS"):
+        Settings.from_env({"PIXEL_REPO": DATA_REPO, "PIXEL_AUDIT_FLUSH_SECONDS": value})
+
+
+@pytest.mark.parametrize("value", ["1", "100"])
+def test_valid_upload_limit(value: str) -> None:
+    settings = Settings.from_env(
+        {"PIXEL_REPO": DATA_REPO, "PIXEL_MAX_UPLOAD_MB": value, "PIXEL_AUDIT_FLUSH_SECONDS": "0.5"}
+    )
+    assert settings.max_upload_bytes == int(value) * 1024 * 1024
+    assert settings.audit_flush_seconds == 0.5
+
+
+def test_health_is_available_without_authentication(client: TestClient) -> None:
+    response = client.get("/api/health")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+
 def create_album(client: TestClient, title: str = "Holidays") -> str:
     response = client.post("/api/albums", json={"title": title, "description": "Summer"})
     assert response.status_code == 201, response.text

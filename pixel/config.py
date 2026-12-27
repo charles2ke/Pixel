@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -60,6 +61,18 @@ class Settings:
         if repo.count("/") != 1 or not all(repo.split("/")):
             raise RuntimeError("set PIXEL_REPO to the owner/name of your GitDb repository")
         secure = env.get("PIXEL_COOKIE_SECURE")
+        try:
+            max_upload_mb = int(env.get("PIXEL_MAX_UPLOAD_MB", "50"))
+        except ValueError as exc:
+            raise RuntimeError("PIXEL_MAX_UPLOAD_MB must be an integer between 1 and 100") from exc
+        if not 1 <= max_upload_mb <= 100:
+            raise RuntimeError("PIXEL_MAX_UPLOAD_MB must be an integer between 1 and 100")
+        try:
+            audit_flush_seconds = float(env.get("PIXEL_AUDIT_FLUSH_SECONDS", "10"))
+        except ValueError as exc:
+            raise RuntimeError("PIXEL_AUDIT_FLUSH_SECONDS must be a positive finite number") from exc
+        if not math.isfinite(audit_flush_seconds) or audit_flush_seconds <= 0:
+            raise RuntimeError("PIXEL_AUDIT_FLUSH_SECONDS must be a positive finite number")
         return cls(
             repo=repo,
             branch=env.get("PIXEL_BRANCH", "main").strip() or "main",
@@ -67,11 +80,11 @@ class Settings:
             media_root=env.get("PIXEL_MEDIA_ROOT", "media").strip("/ ") or "media",
             api_url=env.get("PIXEL_API_URL", DEFAULT_API_URL).rstrip("/"),
             raw_url=env.get("PIXEL_RAW_URL", DEFAULT_RAW_URL).rstrip("/"),
-            max_upload_bytes=int(env.get("PIXEL_MAX_UPLOAD_MB", "50")) * 1024 * 1024,
+            max_upload_bytes=max_upload_mb * 1024 * 1024,
             audit_repo=env.get("PIXEL_AUDIT_REPO", "").strip() or None,
             audit_branch=env.get("PIXEL_AUDIT_BRANCH", "").strip() or None,
             audit_token=env.get("PIXEL_AUDIT_TOKEN", "").strip() or None,
-            audit_flush_seconds=float(env.get("PIXEL_AUDIT_FLUSH_SECONDS", "10")),
+            audit_flush_seconds=audit_flush_seconds,
             audit_anonymize_ip=_flag(env.get("PIXEL_AUDIT_ANONYMIZE_IP"), False),
             trust_proxy=_flag(env.get("PIXEL_TRUST_PROXY"), False),
             cookie_secure=None if secure in (None, "") else _flag(secure, True),

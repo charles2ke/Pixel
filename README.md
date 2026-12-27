@@ -175,7 +175,15 @@ docker run -p 8000:8000 --env-file .env pixel
 ```
 
 The container listens on `$PORT` (default `8000`) with a single worker. Put it
-behind HTTPS and set `PIXEL_TRUST_PROXY=1` when a proxy terminates TLS.
+behind HTTPS and set `PIXEL_TRUST_PROXY=1` and `PIXEL_COOKIE_SECURE=1` when a
+proxy terminates TLS. Restrict access to the application port to that proxy:
+otherwise clients can forge forwarded headers, including the IP used for login
+throttling. The proxy must overwrite `X-Forwarded-Proto` and append the client
+address to `X-Forwarded-For`.
+
+The container health check calls `/api/health` for process liveness only; it
+does not check GitHub access or audit delivery. Sessions and rate limits are
+in memory: use one instance, and expect sessions to be lost on restart.
 
 ### Configuration
 
@@ -185,11 +193,11 @@ behind HTTPS and set `PIXEL_TRUST_PROXY=1` when a proxy terminates TLS.
 | `PIXEL_BRANCH` | `main` | Branch to read and write |
 | `PIXEL_DATA_ROOT` | `data` | GitDb root folder |
 | `PIXEL_MEDIA_ROOT` | `media` | Folder for photo/video files |
-| `PIXEL_MAX_UPLOAD_MB` | `50` | Largest accepted upload (GitHub's hard limit is 100 MB per file) |
+| `PIXEL_MAX_UPLOAD_MB` | `50` | Largest accepted upload in MB (integer from 1 to 100) |
 | `PIXEL_AUDIT_REPO` | *(required with a token)* | Private repository for the visitor audit log; must differ from `PIXEL_REPO` |
 | `PIXEL_AUDIT_BRANCH` | `PIXEL_BRANCH` | Branch for the audit log |
 | `PIXEL_AUDIT_TOKEN` | *(none)* | Token used to write audit entries; without it events only go to the server log |
-| `PIXEL_AUDIT_FLUSH_SECONDS` | `10` | How often buffered audit events are committed |
+| `PIXEL_AUDIT_FLUSH_SECONDS` | `10` | Positive finite interval between audit flushes, in seconds |
 | `PIXEL_AUDIT_ANONYMIZE_IP` | `0` | Audit only the network part of IP addresses (IPv4 /24, IPv6 /48) |
 | `PIXEL_TRUST_PROXY` | `0` | Use `X-Forwarded-For` / `X-Forwarded-Proto` from a single reverse proxy (the last `X-Forwarded-For` address is the visitor's) |
 | `PIXEL_COOKIE_SECURE` | auto | Force the `Secure` cookie flag on/off (auto = on for HTTPS) |
@@ -264,3 +272,25 @@ enforces private/public repositories and collaborator permissions. The
 Playwright tests save screenshots to `test-results/screenshots`
 (override with `PIXEL_SCREENSHOTS`); CI uploads them as the
 `playwright-screenshots` artifact.
+
+### Production-readiness status
+
+This is a personal single-instance application, not yet an enterprise-ready
+service. Before production use, operators should separately address:
+
+* Dependency locking and reproducible builds, a dependency vulnerability
+  audit, and verification of repository code and secret scanning. Dependabot
+  proposes updates; it does not prove that dependencies are vulnerability-free.
+* A full-history secrets audit and deployment-specific secret storage and
+  rotation. Keep `.env` and tokens out of source control.
+* Separate development, staging and production repositories and secrets;
+  validate backups, restore procedures, and access controls.
+* Metrics, alerting, error tracking, load testing and a GitHub-aware readiness
+  check. Audit events are buffered and may be lost during an interrupted
+  shutdown; logs should be protected because they contain visitor information.
+* A maintainer-selected license, security reporting and contribution policies,
+  changelog and release procedure. No license is granted by this README.
+
+CI runs lint and tests on pull requests and builds the container image. Its
+status and any GitHub scanning alerts must be verified in the target repository;
+local tests alone cannot establish that CI is green.
