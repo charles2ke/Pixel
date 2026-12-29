@@ -5,13 +5,15 @@ Run with ``PIXEL_REPO=owner/name uvicorn pixel.app:app``. See README.md.
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import logging
 import secrets
 import threading
 import time
 from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager, nullcontext
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from datetime import date as Date
@@ -44,6 +46,7 @@ from gitdb import (
     RateLimitError,
 )
 from gitdb import ValidationError as GitDbValidationError
+from starlette.concurrency import run_in_threadpool
 
 from . import archive, images, library, metadata, store
 from .audit import AuditLog
@@ -158,8 +161,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     cleaned_lock = threading.Lock()
     #: Bound concurrent full-video scans separately from shared-photo rendering.
     video_scan_slots = threading.BoundedSemaphore(1)
-    shared_photo_slots = threading.BoundedSemaphore(2)
-    preview_slots = threading.BoundedSemaphore(2)
+    shared_photo_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pixel-shared-photo")
+    preview_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pixel-preview")
     last_purge = [float("-inf")]
     audit_log = AuditLog(settings)
     anonymous_db = store.open_db(settings, None)
@@ -383,17 +386,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         raw = open_raw(settings.raw_url, settings.repo, ref or settings.branch, path, token)
         return b"".join(raw.iter_bytes())
 
-    def rendered(
+    async def rendered(
         path: str | None,
         token: str | None,
         size: int,
         *,
-        slots: threading.BoundedSemaphore | None = None,
+        pool: ThreadPoolExecutor,
         ref: str | None = None,
     ) -> Response:
         """Send a photo as a JPEG without metadata that every browser can show."""
-        with slots if slots is not None else nullcontext():
-            data = images.render(read_file(path, token, ref), size)
+        data = await asyncio.get_running_loop().run_in_executor(
+            pool, lambda: images.render(read_file(path, token, ref), size)
+        )
         if data is None:
             raise HTTPException(415, "This photo cannot be converted for display.")
         return Response(data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
@@ -794,18 +798,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return stream(request, who, item, "original")
 
     @app.get("/api/media/{media_id}/preview")
-    def preview(request: Request, media_id: str) -> Response:
+    async def preview(request: Request, media_id: str) -> Response:
         """A JPEG of a photo that not every browser can show (HEIC, HEIF)."""
-        who = require_view(request, viewer(request))
-        item = store.get_media(who.db, media_id)
+        who = await run_in_threadpool(lambda: require_view(request, viewer(request)))
+        item = await run_in_threadpool(store.get_media, who.db, media_id)
         if item.get("mime") not in store.PREVIEW_TYPES:
             raise HTTPException(404, "not available")
         record(request, who, "view_media", album=item.get("album"), media=item["_id"])
-        return rendered(
+        return await rendered(
             store.safe_media_path(settings, item.get("path")),
             who.token,
             images.PREVIEW_SIZE,
-            slots=preview_slots,
+            pool=preview_pool,
         )
 
     @app.get("/api/media/{media_id}/download")
@@ -1042,33 +1046,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return shared, shared.item(media_id)
 
     @app.get("/api/shared/{share_id}/media/{media_id}/thumb")
-    def shared_thumb(request: Request, share_id: str, media_id: str) -> Response:
-        shared, item = shared_item(request, share_id, media_id)
+    async def shared_thumb(request: Request, share_id: str, media_id: str) -> Response:
+        shared, item = await run_in_threadpool(shared_item, request, share_id, media_id)
         path = store.safe_media_path(settings, item.get("thumb"))
-        return rendered(
+        return await rendered(
             path,
             settings.share_token,
             images.THUMB_SIZE,
-            slots=shared_photo_slots,
+            pool=shared_photo_pool,
             ref=shared.revision,
         )
 
     @app.get("/api/shared/{share_id}/media/{media_id}/view")
-    def shared_view(request: Request, share_id: str, media_id: str) -> Response:
-        shared, item = shared_item(request, share_id, media_id)
+    async def shared_view(request: Request, share_id: str, media_id: str) -> Response:
+        shared, item = await run_in_threadpool(shared_item, request, share_id, media_id)
         range_header = request.headers.get("range")
         if not range_header or range_header.replace(" ", "") == "bytes=0-":
             record(
                 request, None, "view_shared_media", album=shared.album["_id"], media=media_id, share=share_id
             )
         if item.get("kind") == "video":
-            return clean_video(request, shared, item)
+            return await run_in_threadpool(clean_video, request, shared, item)
         path = store.safe_media_path(settings, item.get("path"))
-        return rendered(
+        return await rendered(
             path,
             settings.share_token,
             images.PREVIEW_SIZE,
-            slots=shared_photo_slots,
+            pool=shared_photo_pool,
             ref=shared.revision,
         )
 

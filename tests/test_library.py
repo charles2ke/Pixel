@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import struct
@@ -762,7 +763,7 @@ def test_video_cleaning_does_not_hold_cache_lock_during_download(
                 "server": ("testserver", 80),
             }
         )
-        return route.endpoint(request, share["id"], media_id)
+        return asyncio.run(route.endpoint(request, share["id"], media_id))
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(view, first_id)
@@ -834,6 +835,123 @@ def test_shared_photo_semaphore_blocks_third_download_until_render_finishes(
         client.close()
     assert [response.status_code for response in results] == [200, 200, 200]
     assert third_download.is_set()
+
+
+def test_shared_photo_burst_does_not_block_unrelated_requests(
+    owner: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    album = create_album(owner)
+    media = upload(owner, album, "photo.jpg", jpeg(), jpeg()).json()["id"]
+    share = owner.post(f"/api/albums/{album}/shares", json={"days": 1}).json()
+    assert open_link(owner, share["link"]).status_code == 200
+    two_rendering = threading.Event()
+    all_checked = threading.Event()
+    release = threading.Event()
+    lock = threading.Lock()
+    rendered_count = 0
+    checked_count = 0
+    original_render = images.render
+    original_granted = pixel.app.SharedAlbums.granted
+
+    def pause_render(data, size):
+        nonlocal rendered_count
+        with lock:
+            rendered_count += 1
+            if rendered_count == 2:
+                two_rendering.set()
+        if not release.wait(timeout=15):
+            raise RuntimeError("render wait timed out")
+        return original_render(data, size)
+
+    def track_granted(*args, **kwargs):
+        nonlocal checked_count
+        result = original_granted(*args, **kwargs)
+        with lock:
+            checked_count += 1
+            if checked_count == 42:
+                all_checked.set()
+        return result
+
+    monkeypatch.setattr(pixel.app.images, "render", pause_render)
+    monkeypatch.setattr(pixel.app.SharedAlbums, "granted", track_granted)
+    url = f"/api/shared/{share['id']}/media/{media}/thumb"
+    with ThreadPoolExecutor(max_workers=43) as pool:
+        jobs = [pool.submit(owner.get, url) for _ in range(42)]
+        try:
+            assert two_rendering.wait(timeout=5)
+            assert all_checked.wait(timeout=10)
+            assert pool.submit(owner.get, "/api/session").result(timeout=3).status_code == 200
+            assert rendered_count == 2
+        finally:
+            release.set()
+        assert all(job.result(timeout=15).status_code == 200 for job in jobs)
+
+
+def test_cancelled_photo_render_keeps_its_worker_until_finished(
+    owner: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from starlette.requests import Request
+
+    album = create_album(owner)
+    media = upload(owner, album, "photo.jpg", jpeg(), jpeg()).json()["id"]
+    share = owner.post(f"/api/albums/{album}/shares", json={"days": 1}).json()
+    assert open_link(owner, share["link"]).status_code == 200
+    cookie = owner.cookies.get("pixel_share")
+    path = f"/api/shared/{share['id']}/media/{media}/thumb"
+    route = next(
+        route
+        for route in owner.app.routes
+        if getattr(route, "path", "").endswith("/thumb")
+        and getattr(route, "path", "").startswith("/api/shared/")
+    )
+    two_started = threading.Event()
+    third_started = threading.Event()
+    release = threading.Event()
+    lock = threading.Lock()
+    count = 0
+    original_render = images.render
+
+    def pause_render(data, size):
+        nonlocal count
+        with lock:
+            count += 1
+            if count == 2:
+                two_started.set()
+            if count == 3:
+                third_started.set()
+        if not release.wait(timeout=10):
+            raise RuntimeError("render wait timed out")
+        return original_render(data, size)
+
+    monkeypatch.setattr(pixel.app.images, "render", pause_render)
+
+    async def exercise():
+        def request():
+            return Request(
+                {
+                    "type": "http",
+                    "method": "GET",
+                    "path": path,
+                    "headers": [(b"cookie", f"pixel_share={cookie}".encode())],
+                }
+            )
+
+        first = asyncio.create_task(route.endpoint(request(), share["id"], media))
+        second = asyncio.create_task(route.endpoint(request(), share["id"], media))
+        try:
+            assert await asyncio.to_thread(two_started.wait, 5)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            third = asyncio.create_task(route.endpoint(request(), share["id"], media))
+            assert not await asyncio.to_thread(third_started.wait, 0.3)
+        finally:
+            release.set()
+        assert (await second).status_code == 200
+        assert (await third).status_code == 200
+        assert third_started.is_set()
+
+    asyncio.run(exercise())
 
 
 def test_video_scan_semaphore_limits_first_time_downloads(
@@ -1024,6 +1142,28 @@ def test_shared_videos_reject_unvalidated_url_boxes(owner: TestClient, layout: s
     assert open_link(owner, share["link"]).status_code == 200
     url = f"/api/shared/{share['id']}/media/{media}/view"
     start = data.index(private) if contents == "private-url" else 0
+    for headers in ({}, {"Range": f"bytes={start}-{start + 9}"}):
+        response = owner.get(url, headers=headers)
+        assert response.status_code == 415
+        assert private not in response.content
+
+
+def test_shared_videos_reject_flac_metadata(owner: TestClient) -> None:
+    private = b"GPS=+48.8584+002.2945/private-file"
+    comment = struct.pack("<I", 0) + struct.pack("<I", 1) + struct.pack("<I", len(private)) + private
+    streaminfo = b"\x00\x00\x00\x22" + bytes(34)
+    flac = box(b"dfLa", bytes(4) + streaminfo + b"\x84" + len(comment).to_bytes(3, "big") + comment)
+    entry = box(b"fLaC", bytes(28) + flac)
+    description = box(b"stsd", bytes(4) + struct.pack(">I", 1) + entry)
+    data = place_video(b"soun", box(b"minf", box(b"stbl", description)))
+    assert metadata.location_free_patches(data, "video/mp4") is None
+
+    album = create_album(owner)
+    media = upload(owner, album, "flac.mp4", data).json()["id"]
+    share = owner.post(f"/api/albums/{album}/shares", json={"days": 1}).json()
+    assert open_link(owner, share["link"]).status_code == 200
+    url = f"/api/shared/{share['id']}/media/{media}/view"
+    start = data.index(private)
     for headers in ({}, {"Range": f"bytes={start}-{start + 9}"}):
         response = owner.get(url, headers=headers)
         assert response.status_code == 415

@@ -336,10 +336,11 @@ def _blank_boxes(
             b"esds",
             b"iods",
             b"schm",
+            b"dfLa",
         ):
             # These containers and group descriptions have no validated
-            # playback-only layout here. Descriptors and scheme boxes can
-            # include private URLs; do not expose their opaque payloads either.
+            # playback-only layout here. Descriptors, scheme and FLAC boxes
+            # can include private metadata; do not expose their opaque payloads.
             return False
         elif kind == b"stsd":
             if not _blank_sample_descriptions(data, payload, payload_end, patches):
