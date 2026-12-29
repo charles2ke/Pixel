@@ -197,7 +197,7 @@ in memory: use one instance, and expect sessions to be lost on restart.
 | `PIXEL_AUDIT_REPO` | *(required with a token)* | Private repository for the visitor audit log; must differ from `PIXEL_REPO` |
 | `PIXEL_AUDIT_BRANCH` | `PIXEL_BRANCH` | Branch for the audit log |
 | `PIXEL_AUDIT_TOKEN` | *(none)* | Token used to write audit entries; without it events only go to the server log |
-| `PIXEL_AUDIT_FLUSH_SECONDS` | `10` | Positive finite interval between audit flushes, in seconds |
+| `PIXEL_AUDIT_FLUSH_SECONDS` | `10` | Positive finite interval between audit flushes, in seconds; no greater than Python's platform-specific `threading.TIMEOUT_MAX` |
 | `PIXEL_AUDIT_ANONYMIZE_IP` | `0` | Audit only the network part of IP addresses (IPv4 /24, IPv6 /48) |
 | `PIXEL_TRUST_PROXY` | `0` | Use `X-Forwarded-For` / `X-Forwarded-Proto` from a single reverse proxy (the last `X-Forwarded-For` address is the visitor's) |
 | `PIXEL_COOKIE_SECURE` | auto | Force the `Secure` cookie flag on/off (auto = on for HTTPS) |

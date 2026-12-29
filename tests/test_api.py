@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import shlex
 import struct
@@ -51,10 +52,19 @@ def test_invalid_upload_limit_is_rejected(value: str) -> None:
         Settings.from_env({"PIXEL_REPO": DATA_REPO, "PIXEL_MAX_UPLOAD_MB": value})
 
 
-@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf", "invalid"])
+@pytest.mark.parametrize(
+    "value",
+    ["0", "-1", "nan", "inf", "invalid", "1e100", str(math.nextafter(threading.TIMEOUT_MAX, math.inf))],
+)
 def test_invalid_audit_interval_is_rejected(value: str) -> None:
     with pytest.raises(RuntimeError, match="PIXEL_AUDIT_FLUSH_SECONDS"):
         Settings.from_env({"PIXEL_REPO": DATA_REPO, "PIXEL_AUDIT_FLUSH_SECONDS": value})
+
+
+@pytest.mark.parametrize("value", ["0.5", str(threading.TIMEOUT_MAX)])
+def test_valid_audit_interval(value: str) -> None:
+    settings = Settings.from_env({"PIXEL_REPO": DATA_REPO, "PIXEL_AUDIT_FLUSH_SECONDS": value})
+    assert settings.audit_flush_seconds == float(value)
 
 
 @pytest.mark.parametrize("value", ["1", "100"])

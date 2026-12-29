@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
@@ -70,9 +71,15 @@ class Settings:
         try:
             audit_flush_seconds = float(env.get("PIXEL_AUDIT_FLUSH_SECONDS", "10"))
         except ValueError as exc:
-            raise RuntimeError("PIXEL_AUDIT_FLUSH_SECONDS must be a positive finite number") from exc
-        if not math.isfinite(audit_flush_seconds) or audit_flush_seconds <= 0:
-            raise RuntimeError("PIXEL_AUDIT_FLUSH_SECONDS must be a positive finite number")
+            raise RuntimeError(
+                "PIXEL_AUDIT_FLUSH_SECONDS must be a positive finite number "
+                f"no greater than threading.TIMEOUT_MAX ({threading.TIMEOUT_MAX})"
+            ) from exc
+        if not math.isfinite(audit_flush_seconds) or not 0 < audit_flush_seconds <= threading.TIMEOUT_MAX:
+            raise RuntimeError(
+                "PIXEL_AUDIT_FLUSH_SECONDS must be a positive finite number "
+                f"no greater than threading.TIMEOUT_MAX ({threading.TIMEOUT_MAX})"
+            )
         return cls(
             repo=repo,
             branch=env.get("PIXEL_BRANCH", "main").strip() or "main",
