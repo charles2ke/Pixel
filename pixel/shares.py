@@ -1,0 +1,224 @@
+"""Expiring share links: one album, read-only, for people without a GitHub account.
+
+A link is ``/#/shared/{share id}/{secret}``. The secret is in the fragment, so
+browsers never send it in a URL; only its SHA-256 is stored in the data
+repository. Shared albums are read with the server's own read-only token, and
+every request checks that the link has neither expired nor been revoked.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import secrets
+import threading
+import time
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from gitdb import GitDb
+
+from .config import Settings
+from .store import (
+    ALBUMS,
+    SHARES,
+    WRITE_LOCK,
+    StoreError,
+    album_media,
+    check_id,
+    get_album,
+    open_db,
+    refresh,
+)
+
+MAX_DAYS = 365
+#: How long an opened album is served from memory. Changes made through Pixel
+#: drop it at once, so this only delays changes made directly on GitHub.
+CACHE_SECONDS = 30
+MAX_CACHED = 64
+
+
+def _digest(secret: str) -> str:
+    return hashlib.sha256(secret.encode()).hexdigest()
+
+
+def _active(share: dict[str, Any]) -> bool:
+    if share.get("revoked_at"):
+        return False
+    try:
+        expires = datetime.fromisoformat(str(share.get("expires_at")))
+    except ValueError:
+        return False
+    return expires.tzinfo is not None and expires > datetime.now(UTC)
+
+
+def public_share(share: dict[str, Any], titles: dict[str, str]) -> dict[str, Any]:
+    return {
+        "id": share.get("_id"),
+        "album": share.get("album"),
+        "album_title": titles.get(str(share.get("album"))),
+        "expires_at": share.get("expires_at"),
+        "revoked_at": share.get("revoked_at"),
+        "active": _active(share),
+        "created_by": share.get("created_by"),
+        "created_at": share.get("_created_at"),
+    }
+
+
+def create_share(db: GitDb, album_id: str, days: Any, actor: str) -> tuple[dict[str, Any], str]:
+    """Create a link to an album and return ``(share, secret)``. The secret is not stored."""
+    if not isinstance(days, int) or isinstance(days, bool) or not 1 <= days <= MAX_DAYS:
+        raise StoreError(f"a share link lasts between 1 and {MAX_DAYS} days")
+    secret = secrets.token_urlsafe(32)
+    expires = datetime.now(UTC) + timedelta(days=days)
+    with WRITE_LOCK:
+        album = get_album(db, album_id)
+        document = {
+            "album": album["_id"],
+            "secret_sha256": _digest(secret),
+            "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "revoked_at": None,
+            "created_by": actor,
+        }
+        share_id = db.collection(SHARES).insert(document, message=f"pixel: share album {album['_id']}")
+    return {**document, "_id": share_id}, secret
+
+
+def list_shares(db: GitDb) -> list[dict[str, Any]]:
+    refresh(db, ALBUMS)
+    refresh(db, SHARES)
+    titles = {str(album["_id"]): str(album.get("title") or "") for album in db.collection(ALBUMS).all()}
+    shares = [public_share(share, titles) for share in db.collection(SHARES).all()]
+    shares.sort(key=lambda share: (share["active"], str(share["id"])), reverse=True)
+    return shares
+
+
+def revoke_share(db: GitDb, share_id: str) -> dict[str, Any]:
+    with WRITE_LOCK:
+        share = db.collection(SHARES).get(check_id(share_id, "share"), fresh=True)
+        if share is None:
+            raise StoreError("share link not found", 404)
+        if share.get("revoked_at"):
+            return share
+        now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return db.collection(SHARES).update(
+            share["_id"], {"revoked_at": now}, message=f"pixel: revoke share {share['_id']}"
+        )
+
+
+@dataclass
+class SharedAlbum:
+    share: dict[str, Any]
+    album: dict[str, Any]
+    items: list[dict[str, Any]]
+
+    def item(self, media_id: str) -> dict[str, Any]:
+        for item in self.items:
+            if item.get("_id") == media_id:
+                return item
+        raise StoreError("photo or video not found", 404)
+
+    def public(self) -> dict[str, Any]:
+        """Describe the album without anything that is only for repository members."""
+        fields = ("title", "description", "kind", "mime", "taken_at")
+        return {
+            "id": self.share["_id"],
+            "title": self.album.get("title", ""),
+            "description": self.album.get("description", ""),
+            "expires_at": self.share.get("expires_at"),
+            "items": [
+                {
+                    "id": item.get("_id"),
+                    **{field: item.get(field) for field in fields},
+                    "has_thumb": bool(item.get("thumb")),
+                    "created_at": item.get("_created_at"),
+                }
+                for item in self.items
+            ],
+        }
+
+
+class SharedAlbums:
+    """Opens share links with the server's own token."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.db = open_db(settings, settings.share_token) if settings.share_token else None
+        self._key = secrets.token_bytes(32)
+        self._lock = threading.Lock()
+        self._cache: dict[str, tuple[float, SharedAlbum]] = {}
+        self._generation = 0
+        #: Lets one request read an album while the others (its thumbnails) wait for it.
+        self._reading = threading.Lock()
+
+    def clear(self) -> None:
+        """Forget everything after a change, so that it shows immediately."""
+        with self._lock:
+            self._cache.clear()
+            self._generation += 1
+
+    def grant(self, share_id: str) -> str:
+        """Return the cookie value proving that a visitor presented the link's secret."""
+        return hmac.new(self._key, share_id.encode(), hashlib.sha256).hexdigest()
+
+    def open(self, share_id: str, secret: str) -> SharedAlbum:
+        """Check a link's secret and return what it shares."""
+        shared = self._load(share_id)
+        if not hmac.compare_digest(str(shared.share.get("secret_sha256")), _digest(secret)):
+            raise _unavailable()
+        return shared
+
+    def granted(self, share_id: str, grant: str | None) -> SharedAlbum:
+        """Return what a link shares to a visitor who opened it before."""
+        if not grant or not hmac.compare_digest(grant.encode(), self.grant(share_id).encode()):
+            raise _unavailable()
+        return self._load(share_id)
+
+    def _load(self, share_id: str) -> SharedAlbum:
+        if self.db is None:
+            raise _unavailable()
+        shared = self._cached(share_id)
+        if shared is None:
+            with self._reading:
+                shared = self._cached(share_id) or self._read_and_cache(self.db, share_id)
+        if not _active(shared.share):
+            raise _unavailable()
+        return shared
+
+    def _cached(self, share_id: str) -> SharedAlbum | None:
+        with self._lock:
+            cached = self._cache.get(share_id)
+        return cached[1] if cached and cached[0] > time.monotonic() else None
+
+    def _read_and_cache(self, db: GitDb, share_id: str) -> SharedAlbum:
+        with self._lock:
+            generation = self._generation
+        shared = self._read(db, share_id)
+        with self._lock:
+            if generation == self._generation:  # nothing changed while reading
+                self._cache.pop(share_id, None)
+                while len(self._cache) >= MAX_CACHED:
+                    del self._cache[next(iter(self._cache))]
+                self._cache[share_id] = (time.monotonic() + CACHE_SECONDS, shared)
+        return shared
+
+    @staticmethod
+    def _read(db: GitDb, share_id: str) -> SharedAlbum:
+        try:
+            share_id = check_id(share_id, "share")
+        except StoreError as exc:
+            raise _unavailable() from exc
+        share = db.collection(SHARES).get(share_id, fresh=True)
+        if share is None or not _active(share):
+            raise _unavailable()
+        refresh(db, ALBUMS)
+        try:
+            album = get_album(db, str(share.get("album")))
+        except StoreError as exc:
+            raise _unavailable() from exc
+        return SharedAlbum(share, album, album_media(db, album["_id"]))
+
+
+def _unavailable() -> StoreError:
+    # The same answer for wrong, expired and revoked links.
+    return StoreError("This share link is not valid any more.", 404)

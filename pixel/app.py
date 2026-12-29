@@ -14,12 +14,24 @@ from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from datetime import date as Date
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import Body, Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi import (
+    BackgroundTasks,
+    Body,
+    Depends,
+    FastAPI,
+    File,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from gitdb import (
@@ -33,17 +45,24 @@ from gitdb import (
 )
 from gitdb import ValidationError as GitDbValidationError
 
-from . import archive, store
+from . import archive, images, library, metadata, store
 from .audit import AuditLog
 from .config import Settings
 from .github import Access, current_user, open_raw, repository_access
 from .sessions import COOKIE, LoginThrottle, Session, SessionStore
+from .shares import SharedAlbum, SharedAlbums, create_share, list_shares, public_share, revoke_share
 
 STATIC = Path(__file__).with_name("static")
 CSRF_HEADER = "x-pixel"
 #: How long a prepared download of selected items stays valid.
 SELECTION_TTL = 600
 MAX_SELECTIONS = 256
+SHARE_COOKIE = "pixel_share"
+#: Seconds between two looks for trash that is due for permanent deletion.
+PURGE_INTERVAL = 60 * 60
+MAX_PAGE = 500
+#: Videos whose metadata-free form is remembered for share links.
+MAX_CLEANED = 256
 #: Largest UTC offset, in minutes, a viewer's clock can have (UTC+14:00).
 MAX_UTC_OFFSET = 14 * 60
 
@@ -132,6 +151,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     sessions = SessionStore(settings.session_idle_seconds, settings.session_max_seconds)
     login_throttle = LoginThrottle()
+    share_throttle = LoginThrottle(limit=30)
+    shared_albums = SharedAlbums(settings)
+    #: Path of a video -> the patches that remove its metadata (``None``: impossible).
+    cleaned: dict[str, list[tuple[int, bytes]] | None] = {}
+    cleaned_lock = threading.Lock()
+    last_purge = [float("-inf")]
     audit_log = AuditLog(settings)
     anonymous_db = store.open_db(settings, None)
     anonymous_client = GitHubClient(None, api_url=settings.api_url)
@@ -244,6 +269,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(401, "Sign in with GitHub to make changes.")
         raise HTTPException(403, f"@{who.login} cannot write to {settings.repo}.")
 
+    def require_admin(request: Request, who: Viewer, message: str) -> Viewer:
+        if who.session is not None and who.access.is_admin:
+            return who
+        record(request, who, "access_denied", need="admin")
+        raise HTTPException(403, message)
+
     def csrf(request: Request) -> None:
         if request.headers.get(CSRF_HEADER) != "1":
             raise HTTPException(403, "missing request header")
@@ -332,10 +363,86 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         headers = {"Content-Disposition": disposition("attachment", filename), "Cache-Control": "no-store"}
         return StreamingResponse(archive.stream_zip(entries), media_type="application/zip", headers=headers)
 
+    def read_file(path: str | None, token: str | None) -> bytes:
+        if path is None:
+            raise HTTPException(404, "not available")
+        raw = open_raw(settings.raw_url, settings.repo, settings.branch, path, token)
+        return b"".join(raw.iter_bytes())
+
+    def rendered(path: str | None, token: str | None, size: int) -> Response:
+        """Send a photo as a JPEG without metadata that every browser can show."""
+        data = images.render(read_file(path, token), size)
+        if data is None:
+            raise HTTPException(415, "This photo cannot be converted for display.")
+        return Response(data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    def clean_video(request: Request, item: dict[str, Any]) -> Response:
+        """Stream a video through a share link with its metadata (such as places) blanked out."""
+        path = store.safe_media_path(settings, item.get("path"))
+        if path is None:
+            raise HTTPException(404, "not available")
+        with cleaned_lock:  # one at a time: the whole file is read once to find the metadata
+            if path not in cleaned:
+                data = read_file(path, settings.share_token)
+                while len(cleaned) >= MAX_CLEANED:
+                    del cleaned[next(iter(cleaned))]
+                cleaned[path] = metadata.location_free_patches(data, item.get("mime"))
+            patches = cleaned[path]
+        if patches is None:
+            raise HTTPException(415, "This video may contain location data and cannot be shared by link.")
+        raw = open_raw(
+            settings.raw_url,
+            settings.repo,
+            settings.branch,
+            path,
+            settings.share_token,
+            range_header=request.headers.get("range"),
+        )
+        start = 0
+        if raw.status == 206:
+            try:
+                start = int(raw.headers["Content-Range"].split()[1].split("-")[0])
+            except (KeyError, IndexError, ValueError) as exc:
+                raw.response.close()
+                raise HTTPException(502, "GitHub sent an unexpected range.") from exc
+        return StreamingResponse(
+            metadata.patched(raw.iter_bytes(), start, patches),
+            status_code=raw.status,
+            media_type=item["mime"],
+            headers={**raw.headers, "Cache-Control": "no-store"},
+        )
+
+    def purge_trash(request: Request, who: Viewer) -> None:
+        try:
+            purged = store.purge_expired(settings, who.db)
+        except (GitDbError, store.StoreError) as exc:
+            log.warning("could not empty the trash: %s", exc)
+            return
+        if purged:
+            record(request, who, "purge_expired", count=purged)
+
+    def viewer_clock(offset: int, name: str | None) -> ZoneInfo | None:
+        if not -MAX_UTC_OFFSET <= offset <= MAX_UTC_OFFSET:
+            raise HTTPException(422, "offset must be the viewer's UTC offset in minutes")
+        try:
+            return ZoneInfo(name) if name is not None else None
+        except (ValueError, OSError, ZoneInfoNotFoundError) as exc:
+            raise HTTPException(422, "timezone must be a valid IANA time zone") from exc
+
+    def parse_day(value: str | None) -> Date | None:
+        if not value:
+            return None
+        try:
+            return datetime.strptime(value, "%Y-%m-%d").date()
+        except ValueError as exc:
+            raise HTTPException(422, "date must look like YYYY-MM-DD") from exc
+
     # --------------------------------------------------------- middleware
     @app.middleware("http")
     async def security_headers(request: Request, call_next: Any) -> Response:
         response: Response = await call_next(request)
+        if request.method not in ("GET", "HEAD") and not request.url.path.startswith("/api/shared/"):
+            shared_albums.clear()  # deleted, moved and revoked things leave share links at once
         response.headers.setdefault("Content-Security-Policy", CSP)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
@@ -388,6 +495,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "access": who.access.as_dict(),
             "audit_enabled": audit_log.enabled,
             "max_upload_bytes": settings.max_upload_bytes,
+            "map_enabled": settings.map_enabled,
+            "sharing_enabled": settings.sharing_enabled,
+            "trash_days": settings.trash_days,
         }
 
     @app.post("/api/login", dependencies=[Depends(csrf)])
@@ -461,8 +571,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # ------------------------------------------------------------- albums
     @app.get("/api/albums")
-    def albums(request: Request) -> dict[str, Any]:
+    def albums(request: Request, background: BackgroundTasks) -> dict[str, Any]:
         who = require_view(request, viewer(request))
+        if who.session is not None and who.access.can_write:
+            # Nobody but a visitor with write access can delete, so they empty the trash.
+            now = time.monotonic()
+            if now - last_purge[0] > PURGE_INTERVAL:
+                last_purge[0] = now
+                background.add_task(purge_trash, request, who)
         return {"albums": store.list_albums(who.db)}
 
     @app.post("/api/albums", dependencies=[Depends(csrf)], status_code=201)
@@ -493,8 +609,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.delete("/api/albums/{album_id}", dependencies=[Depends(csrf)])
     def remove_album(request: Request, album_id: str, with_media: bool = False) -> dict[str, Any]:
         who = require_write(request, viewer(request))
-        deleted = store.delete_album(settings, who.db, album_id, with_media=with_media)
-        record(request, who, "delete_album", album=album_id, count=deleted)
+        deleted = store.delete_album(settings, who.db, album_id, with_media=with_media, actor=who.login or "")
+        record(request, who, "trash_album", album=album_id, count=deleted)
         return {"ok": True, "deleted": deleted}
 
     @app.get("/api/albums/{album_id}/download")
@@ -556,8 +672,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.delete("/api/media/{media_id}", dependencies=[Depends(csrf)])
     def remove_media(request: Request, media_id: str) -> dict[str, bool]:
         who = require_write(request, viewer(request))
-        item = store.delete_media(settings, who.db, media_id)
-        record(request, who, "delete_media", album=item.get("album"), media=media_id)
+        item = store.delete_media(settings, who.db, media_id, who.login or "")
+        record(request, who, "trash_media", album=item.get("album"), media=media_id)
         return {"ok": True}
 
     @app.patch("/api/media/{media_id}", dependencies=[Depends(csrf)])
@@ -588,8 +704,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/albums/{album_id}/media/delete", dependencies=[Depends(csrf)])
     def remove_many(request: Request, album_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, int]:
         who = require_write(request, viewer(request))
-        items = store.delete_media_many(settings, who.db, album_id, payload.get("ids"))
-        record(request, who, "delete_media", album=album_id, count=len(items))
+        items = store.delete_media_many(settings, who.db, album_id, payload.get("ids"), who.login or "")
+        record(request, who, "trash_media", album=album_id, count=len(items))
         return {"deleted": len(items)}
 
     @app.get("/api/media/{media_id}/thumb")
@@ -608,6 +724,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             record(request, who, "view_media", album=item.get("album"), media=item["_id"])
         return stream(request, who, item, "original")
 
+    @app.get("/api/media/{media_id}/preview")
+    def preview(request: Request, media_id: str) -> Response:
+        """A JPEG of a photo that not every browser can show (HEIC, HEIF)."""
+        who = require_view(request, viewer(request))
+        item = store.get_media(who.db, media_id)
+        if item.get("mime") not in store.PREVIEW_TYPES:
+            raise HTTPException(404, "not available")
+        record(request, who, "view_media", album=item.get("album"), media=item["_id"])
+        return rendered(store.safe_media_path(settings, item.get("path")), who.token, images.PREVIEW_SIZE)
+
     @app.get("/api/media/{media_id}/download")
     def download(request: Request, media_id: str) -> Response:
         who = require_view(request, viewer(request))
@@ -623,23 +749,209 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         """Photos and videos from this month in earlier years, in the viewer's time zone."""
         who = require_view(request, viewer(request))
-        if not -MAX_UTC_OFFSET <= offset <= MAX_UTC_OFFSET:
-            raise HTTPException(422, "offset must be the viewer's UTC offset in minutes")
-        try:
-            viewer_zone = ZoneInfo(timezone) if timezone is not None else None
-        except (ValueError, ZoneInfoNotFoundError) as exc:
-            raise HTTPException(422, "timezone must be a valid IANA time zone") from exc
-        if date is None:
+        viewer_zone = viewer_clock(offset, timezone)
+        today = parse_day(date)
+        if today is None:
             now = datetime.now(UTC)
             today = (now.astimezone(viewer_zone) if viewer_zone else now + timedelta(minutes=offset)).date()
-        else:
-            try:
-                today = datetime.strptime(date, "%Y-%m-%d").date()
-            except ValueError as exc:
-                raise HTTPException(422, "date must look like YYYY-MM-DD") from exc
         items = store.memories(who.db, today, offset, viewer_zone)
         record(request, who, "view_memories", count=len(items))
         return {"date": today.isoformat(), "items": items}
+
+    # ------------------------------------------------------------ library
+    @app.get("/api/timeline")
+    def timeline(request: Request, start: int = 0, limit: int = 200) -> dict[str, Any]:
+        """Everything in every album, newest first, a page at a time."""
+        who = require_view(request, viewer(request))
+        first = max(0, start)
+        items = library.timeline(who.db)
+        end = first + max(1, min(limit, MAX_PAGE))
+        if first == 0:
+            record(request, who, "view_timeline", count=len(items))
+        return {"items": items[first:end], "total": len(items), "next": end if end < len(items) else None}
+
+    @app.get("/api/search")
+    def search(
+        request: Request,
+        q: str = Query("", max_length=library.MAX_QUERY),
+        first: str | None = Query(None, alias="from"),
+        last: str | None = Query(None, alias="to"),
+        offset: int = 0,
+        timezone: str | None = None,
+    ) -> dict[str, Any]:
+        """Find photos and videos by their texts and the days they were taken."""
+        who = require_view(request, viewer(request))
+        zone = viewer_clock(offset, timezone)
+        start, end = parse_day(first), parse_day(last)
+        if not q.strip() and start is None and end is None:
+            raise HTTPException(422, "enter something to search for")
+        items = library.search(who.db, q, start, end, offset, zone)
+        record(request, who, "search", count=len(items))
+        return {"items": items[:MAX_PAGE], "total": len(items)}
+
+    @app.get("/api/map")
+    def photo_map(request: Request) -> dict[str, Any]:
+        who = require_view(request, viewer(request))
+        if not settings.map_enabled:
+            raise HTTPException(404, "The map is switched off.")
+        items = library.places(who.db)
+        record(request, who, "view_map", count=len(items))
+        return {"items": items}
+
+    @app.get("/api/favourites")
+    def favourites(request: Request) -> dict[str, Any]:
+        who = require_write(request, viewer(request))
+        return {"items": library.favourites(who.db, who.login or "")}
+
+    @app.put("/api/media/{media_id}/favourite", dependencies=[Depends(csrf)])
+    def favourite(request: Request, media_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, bool]:
+        who = require_write(request, viewer(request))
+        marked = payload.get("favourite")
+        if not isinstance(marked, bool):
+            raise HTTPException(422, "favourite must be true or false")
+        library.set_favourite(who.db, who.login or "", media_id, marked)
+        return {"favourite": marked}
+
+    @app.post("/api/media/dates", dependencies=[Depends(csrf)])
+    def correct_dates(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Correct when photos and videos were taken; the files stay as they are."""
+        who = require_write(request, viewer(request))
+        changed, skipped = library.correct_dates(who.db, payload.get("ids"), payload)
+        if changed:
+            only = changed[0] if len(changed) == 1 else {}
+            record(
+                request,
+                who,
+                "correct_dates",
+                album=only.get("album"),
+                media=only.get("_id"),
+                count=len(changed),
+            )
+        return {"items": [store.public_media(item) for item in changed], "skipped": skipped}
+
+    @app.get("/api/capacity")
+    def capacity(request: Request) -> dict[str, Any]:
+        who = require_admin(request, viewer(request), "Only repository admins can see the storage.")
+        return library.capacity(settings, who.db)
+
+    # -------------------------------------------------------------- trash
+    @app.get("/api/trash")
+    def trash(request: Request) -> dict[str, Any]:
+        who = require_write(request, viewer(request))
+        return {"items": store.list_trash(settings, who.db), "days": settings.trash_days}
+
+    @app.get("/api/trash/{media_id}/thumb")
+    def trash_thumb(request: Request, media_id: str) -> Response:
+        who = require_write(request, viewer(request))
+        item = who.db.collection(store.TRASH).get(store.check_id(media_id, "media"))
+        if item is None:
+            raise HTTPException(404, "not in the trash")
+        return stream(request, who, item, "thumb")
+
+    @app.post("/api/trash/restore", dependencies=[Depends(csrf)])
+    def restore(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, int]:
+        who = require_write(request, viewer(request))
+        items = store.restore_media(settings, who.db, payload.get("ids"))
+        record(
+            request,
+            who,
+            "restore_media",
+            media=items[0]["_id"] if len(items) == 1 else None,
+            count=len(items),
+        )
+        return {"restored": len(items)}
+
+    @app.post("/api/trash/delete", dependencies=[Depends(csrf)])
+    def purge(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, int]:
+        who = require_write(request, viewer(request))
+        items = store.purge_media(settings, who.db, payload.get("ids"))
+        record(
+            request, who, "purge_media", media=items[0]["_id"] if len(items) == 1 else None, count=len(items)
+        )
+        return {"deleted": len(items)}
+
+    # -------------------------------------------------------- share links
+    def require_sharing(request: Request) -> Viewer:
+        who = require_admin(request, viewer(request), "Only repository admins can manage share links.")
+        if not settings.sharing_enabled:
+            raise HTTPException(404, "Share links are switched off.")
+        return who
+
+    @app.get("/api/shares")
+    def shares(request: Request) -> dict[str, Any]:
+        return {"shares": list_shares(require_sharing(request).db)}
+
+    @app.post("/api/albums/{album_id}/shares", dependencies=[Depends(csrf)], status_code=201)
+    def share_album(request: Request, album_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Create an expiring link; its secret is only ever part of this response."""
+        who = require_sharing(request)
+        share, secret = create_share(who.db, album_id, payload.get("days"), who.login or "")
+        record(request, who, "create_share", album=share["album"], share=share["_id"])
+        return {**public_share(share, {}), "link": f"#/shared/{share['_id']}/{secret}"}
+
+    @app.delete("/api/shares/{share_id}", dependencies=[Depends(csrf)])
+    def remove_share(request: Request, share_id: str) -> dict[str, bool]:
+        who = require_sharing(request)
+        share = revoke_share(who.db, share_id)
+        record(request, who, "revoke_share", album=share.get("album"), share=share["_id"])
+        return {"ok": True}
+
+    @app.post("/api/shared/{share_id}/open", dependencies=[Depends(csrf)])
+    def open_share(
+        request: Request, response: Response, share_id: str, payload: dict[str, Any] = Body(...)
+    ) -> dict[str, Any]:
+        """Show a shared album to anyone holding its link."""
+        secret = payload.get("secret")
+        if not isinstance(secret, str) or not secret or len(secret) > 128:
+            raise HTTPException(422, "the share link is incomplete")
+        address = client_ip(request)
+        wait = share_throttle.reserve(address)
+        if wait:
+            raise HTTPException(
+                429, "Too many attempts. Try again later.", headers={"Retry-After": str(wait)}
+            )
+        failed = False
+        try:
+            shared = shared_albums.open(share_id, secret)
+        except store.StoreError:
+            failed = True
+            record(request, None, "share_denied", share=share_id)
+            raise
+        finally:
+            share_throttle.finish(address, failed=failed)
+        response.set_cookie(
+            SHARE_COOKIE,
+            shared_albums.grant(share_id),
+            httponly=True,
+            samesite="strict",
+            secure=settings.cookie_secure if settings.cookie_secure is not None else is_https(request),
+            path=f"/api/shared/{share_id}",
+        )
+        record(request, None, "open_share", album=shared.album["_id"], share=share_id)
+        return shared.public()
+
+    def shared_item(request: Request, share_id: str, media_id: str) -> tuple[SharedAlbum, dict[str, Any]]:
+        shared = shared_albums.granted(share_id, request.cookies.get(SHARE_COOKIE))
+        return shared, shared.item(media_id)
+
+    @app.get("/api/shared/{share_id}/media/{media_id}/thumb")
+    def shared_thumb(request: Request, share_id: str, media_id: str) -> Response:
+        _, item = shared_item(request, share_id, media_id)
+        path = store.safe_media_path(settings, item.get("thumb"))
+        return rendered(path, settings.share_token, images.THUMB_SIZE)
+
+    @app.get("/api/shared/{share_id}/media/{media_id}/view")
+    def shared_view(request: Request, share_id: str, media_id: str) -> Response:
+        shared, item = shared_item(request, share_id, media_id)
+        range_header = request.headers.get("range")
+        if not range_header or range_header.replace(" ", "") == "bytes=0-":
+            record(
+                request, None, "view_shared_media", album=shared.album["_id"], media=media_id, share=share_id
+            )
+        if item.get("kind") == "video":
+            return clean_video(request, item)
+        path = store.safe_media_path(settings, item.get("path"))
+        return rendered(path, settings.share_token, images.PREVIEW_SIZE)
 
     # -------------------------------------------------------------- audit
     @app.get("/api/audit")
@@ -650,10 +962,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         event: str | None = None,
         who: str | None = None,
     ) -> dict[str, Any]:
-        reader = viewer(request)
-        if reader.session is None or not reader.access.is_admin:
-            record(request, reader, "access_denied", need="admin")
-            raise HTTPException(403, "Only repository admins can read the visitor log.")
+        require_admin(request, viewer(request), "Only repository admins can read the visitor log.")
         events, cursor = audit_log.recent(
             max(1, min(limit, 500)), before=before or None, event=event or None, who=who or None
         )

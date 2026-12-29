@@ -1,19 +1,25 @@
-"""When a photo or video was taken, read from the file's own metadata.
+"""When and where a photo or video was taken, read from the file's own metadata.
 
 Only the few bytes involved are parsed, in pure Python: the EXIF block of JPEG,
 PNG, WebP, HEIC/HEIF and AVIF photos and the movie header of MP4, QuickTime,
 M4V and 3GP videos. Malformed or missing metadata yields ``None``: the date is
 a nicety, never a reason to refuse an upload.
+
+:func:`location_free_patches` does the opposite for videos shown to people
+outside the repository: it says which bytes to blank so no location is sent.
 """
 
 from __future__ import annotations
 
 import re
 import struct
+from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime, timedelta
 
 #: EXIF tags in the TIFF structure: IFD0 and the EXIF sub-IFD.
 _EXIF_IFD = 0x8769
+_GPS_IFD = 0x8825
+_MODEL = 0x0110
 _DATE_TIME = 0x0132
 _DATE_TIME_ORIGINAL = 0x9003
 _DATE_TIME_DIGITIZED = 0x9004
@@ -44,22 +50,152 @@ def taken_at(data: bytes, mime: str | None) -> str | None:
     (``2024-07-14T18:32:05``). Videos give UTC (``2024-07-14T16:32:05Z``).
     """
     try:
-        if mime == "image/jpeg":
-            return _exif_date(_jpeg_exif(data))
-        if mime == "image/png":
-            return _exif_date(_png_exif(data))
-        if mime == "image/webp":
-            return _exif_date(_webp_exif(data))
-        if mime in _HEIF:
-            return _exif_date(_heif_exif(data))
         if mime in _MOVIES:
             return _movie_date(data)
+        return _exif_date(_exif(data, mime))
     except (struct.error, ValueError, IndexError, OverflowError):
         return None
-    return None
+
+
+def camera(data: bytes, mime: str | None) -> str | None:
+    """Return the camera model a photo names, or ``None``."""
+    try:
+        header = _tiff(_exif(data, mime))
+    except (struct.error, ValueError, IndexError, OverflowError):
+        return None
+    model = header[2].get(_MODEL) if header else None
+    if not isinstance(model, str):
+        return None
+    return "".join(ch for ch in model if ch.isprintable()).strip() or None
+
+
+def location(data: bytes, mime: str | None) -> tuple[float, float] | None:
+    """Return the ``(latitude, longitude)`` in a photo's EXIF, or ``None``."""
+    try:
+        header = _tiff(_exif(data, mime))
+        if header is None:
+            return None
+        tiff, endian, main = header
+        pointer = main.get(_GPS_IFD)
+        if not isinstance(pointer, int):
+            return None
+        refs = _ifd(tiff, endian, pointer)
+        latitude = _degrees(tiff, endian, pointer, 2)
+        longitude = _degrees(tiff, endian, pointer, 4)
+    except (struct.error, ValueError, IndexError, OverflowError):
+        return None
+    if (
+        latitude is None
+        or longitude is None
+        or refs.get(1) not in ("N", "S")
+        or refs.get(3) not in ("E", "W")
+    ):
+        return None
+    # Receivers without a fix write zeros.
+    if latitude > 90 or longitude > 180 or (latitude == 0 and longitude == 0):
+        return None
+    return (
+        round(-latitude if refs[1] == "S" else latitude, 6),
+        round(-longitude if refs[3] == "W" else longitude, 6),
+    )
+
+
+def location_free_patches(data: bytes, mime: str | None) -> list[tuple[int, bytes]] | None:
+    """Return ``(offset, replacement)`` patches that drop a video's metadata, sizes unchanged.
+
+    Only the boxes playback needs are kept; user data, metadata and vendor boxes
+    become blank ``free`` boxes. ``None`` means the file cannot be cleaned: it is
+    damaged, of another format, or carries a telemetry track (GoPro, DJI, ...).
+    """
+    if mime == "video/webm":
+        return None if b"LOCATION" in data.upper() else []
+    if mime not in _MOVIES:
+        return None
+    patches: list[tuple[int, bytes]] = []
+    try:
+        if not _blank_boxes(data, 0, len(data), _PLAYABLE, patches):
+            return None
+    except (struct.error, ValueError, IndexError, OverflowError):
+        return None
+    return patches
+
+
+def patched(chunks: Iterable[bytes], start: int, patches: list[tuple[int, bytes]]) -> Iterator[bytes]:
+    """Apply ``patches`` (see :func:`location_free_patches`) to a stream beginning at ``start``."""
+    position = start
+    for chunk in chunks:
+        end = position + len(chunk)
+        for offset, replacement in patches:
+            first, last = max(offset, position), min(offset + len(replacement), end)
+            if first < last:
+                changed = bytearray(chunk)
+                changed[first - position : last - position] = replacement[first - offset : last - offset]
+                chunk = bytes(changed)
+        yield chunk
+        position = end
+
+
+#: Boxes playback needs, by the box holding them (``None``: kept without looking inside).
+_PLAYABLE: dict[bytes, dict | None] = {
+    b"ftyp": None,
+    b"styp": None,
+    b"mdat": None,
+    b"moof": None,
+    b"sidx": None,
+    b"mfra": None,
+    b"moov": {
+        b"mvhd": None,
+        b"mvex": None,
+        b"iods": None,
+        b"trak": {b"tkhd": None, b"edts": None, b"tref": None, b"tapt": None, b"mdia": None},
+    },
+}
+
+
+def _blank_boxes(
+    data: bytes, start: int, end: int, keep: dict[bytes, dict | None], patches: list[tuple[int, bytes]]
+) -> bool:
+    position = start
+    for kind, payload, payload_end in _boxes(data, start, end):
+        if kind not in keep:
+            patches.append((position + 4, b"free"))
+            patches.append((payload, bytes(payload_end - payload)))
+        else:
+            inner = keep[kind]
+            if kind == b"trak" and not _plain_track(data, payload, payload_end):
+                return False
+            if inner is not None and not _blank_boxes(data, payload, payload_end, inner, patches):
+                return False
+        position = payload_end
+    return position == end
+
+
+def _plain_track(data: bytes, start: int, end: int) -> bool:
+    """Whether a track holds pictures, sound, a time code or harmless timed metadata."""
+    media = _box(data, start, end, b"mdia")
+    handler = _box(data, *media, b"hdlr") if media else None
+    if media is None or handler is None:
+        return False
+    kind = data[handler[0] + 8 : handler[0] + 12]
+    if kind in (b"vide", b"soun", b"tmcd"):
+        return True
+    body = data[media[0] : media[1]]
+    return kind == b"meta" and b"mebx" in body and b"location" not in body.lower()
 
 
 # ------------------------------------------------------------- containers
+def _exif(data: bytes, mime: str | None) -> bytes | None:
+    if mime == "image/jpeg":
+        return _jpeg_exif(data)
+    if mime == "image/png":
+        return _png_exif(data)
+    if mime == "image/webp":
+        return _webp_exif(data)
+    if mime in _HEIF:
+        return _heif_exif(data)
+    return None
+
+
 def _without_header(exif: bytes) -> bytes:
     return exif[len(_EXIF_HEADER) :] if exif.startswith(_EXIF_HEADER) else exif
 
@@ -239,13 +375,37 @@ def _item_extents(data: bytes, start: int, end: int, wanted: int) -> tuple[int, 
 
 
 # ------------------------------------------------------------------ dates
-def _exif_date(tiff: bytes | None) -> str | None:
+def _tiff(tiff: bytes | None) -> tuple[bytes, str, dict[int, int | str]] | None:
+    """Return an EXIF block with its byte order and the entries of its first IFD."""
     if not tiff or len(tiff) < 8:
         return None
     endian = {b"II": "<", b"MM": ">"}.get(tiff[:2])
     if endian is None or struct.unpack_from(endian + "H", tiff, 2)[0] != 42:
         return None
-    main = _ifd(tiff, endian, struct.unpack_from(endian + "I", tiff, 4)[0])
+    return tiff, endian, _ifd(tiff, endian, struct.unpack_from(endian + "I", tiff, 4)[0])
+
+
+def _degrees(tiff: bytes, endian: str, offset: int, wanted: int) -> float | None:
+    """Read the degrees, minutes and seconds (three rationals) of a GPS tag."""
+    if not 8 <= offset <= len(tiff) - 2:
+        return None
+    (count,) = struct.unpack_from(endian + "H", tiff, offset)
+    for index in range(min(count, _MAX_ENTRIES)):
+        tag, kind, number, where = struct.unpack_from(endian + "HHII", tiff, offset + 2 + index * 12)
+        if tag != wanted or kind != 5 or number != 3:
+            continue
+        parts = struct.unpack_from(endian + "6I", tiff, where)
+        if 0 in parts[1::2]:
+            return None
+        return parts[0] / parts[1] + parts[2] / parts[3] / 60 + parts[4] / parts[5] / 3600
+    return None
+
+
+def _exif_date(block: bytes | None) -> str | None:
+    header = _tiff(block)
+    if header is None:
+        return None
+    tiff, endian, main = header
     pointer = main.get(_EXIF_IFD)
     exif = _ifd(tiff, endian, pointer) if isinstance(pointer, int) else {}
     for date, offset in (

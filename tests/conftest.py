@@ -19,6 +19,7 @@ OWNER = "owner-token"
 FRIEND = "friend-token"
 STRANGER = "stranger-token"
 AUDIT = "audit-token"
+SHARE = "share-token"
 
 
 @pytest.fixture
@@ -28,7 +29,10 @@ def github() -> Iterator[tuple[FakeGitHub, str]]:
     state.add_user(FRIEND, "friend")
     state.add_user(STRANGER, "stranger")
     state.add_user(AUDIT, "pixel-audit-bot")
-    state.add_repo(DATA_REPO, private=True, roles={"charles2ke": "admin", "friend": "read"})
+    state.add_user(SHARE, "pixel-share-bot")
+    state.add_repo(
+        DATA_REPO, private=True, roles={"charles2ke": "admin", "friend": "read", "pixel-share-bot": "read"}
+    )
     state.add_repo(AUDIT_REPO, private=True, roles={"charles2ke": "admin", "pixel-audit-bot": "write"})
     with ServerThread(build_app(state)) as server:
         yield state, server.url

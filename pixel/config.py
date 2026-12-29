@@ -39,6 +39,13 @@ class Settings:
     audit_flush_seconds: float = 10.0
     #: Store only the network part of visitor IP addresses in the audit log.
     audit_anonymize_ip: bool = False
+    #: Server-held, read-only token for ``repo`` that serves share links to people
+    #: without a GitHub account. Without it, share links are switched off.
+    share_token: str | None = field(default=None, repr=False)
+    #: Read where photos were taken from their EXIF at upload and show a map.
+    map_enabled: bool = False
+    #: Days deleted photos and videos stay in the trash.
+    trash_days: int = 30
     #: Trust ``X-Forwarded-For`` for the visitor address (behind a proxy).
     trust_proxy: bool = False
     #: Force the ``Secure`` cookie flag (otherwise derived from the request scheme).
@@ -52,6 +59,10 @@ class Settings:
     @property
     def audit_enabled(self) -> bool:
         return bool(self.audit_token)
+
+    @property
+    def sharing_enabled(self) -> bool:
+        return bool(self.share_token)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -73,6 +84,9 @@ class Settings:
             audit_token=env.get("PIXEL_AUDIT_TOKEN", "").strip() or None,
             audit_flush_seconds=float(env.get("PIXEL_AUDIT_FLUSH_SECONDS", "10")),
             audit_anonymize_ip=_flag(env.get("PIXEL_AUDIT_ANONYMIZE_IP"), False),
+            share_token=env.get("PIXEL_SHARE_TOKEN", "").strip() or None,
+            map_enabled=_flag(env.get("PIXEL_MAP"), False),
+            trash_days=max(1, int(env.get("PIXEL_TRASH_DAYS", "30"))),
             trust_proxy=_flag(env.get("PIXEL_TRUST_PROXY"), False),
             cookie_secure=None if secure in (None, "") else _flag(secure, True),
         )
