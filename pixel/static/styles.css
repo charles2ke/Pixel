@@ -1002,6 +1002,166 @@ select:focus {
   justify-content: center;
 }
 
+/* -------------------------------------------------------------- library */
+.library-nav {
+  margin-bottom: 1.25rem;
+}
+
+.shift-fields {
+  display: grid;
+  grid-template-columns: 1.4fr repeat(3, 1fr);
+  gap: 0.5rem;
+}
+
+.link-row {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.link-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.map-frame {
+  position: relative;
+  margin-bottom: 0.75rem;
+}
+
+.map {
+  display: block;
+  width: 100%;
+  aspect-ratio: 2;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: #10141f;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.map:focus {
+  outline: none;
+}
+
+.marker {
+  cursor: pointer;
+}
+
+.marker circle {
+  fill: var(--accent);
+  stroke: #fff;
+}
+
+.marker text {
+  fill: #fff;
+  font-weight: 700;
+}
+
+.marker:focus {
+  outline: none;
+}
+
+.marker:hover circle,
+.marker:focus-visible circle {
+  fill: var(--accent-2);
+}
+
+.map-buttons {
+  position: absolute;
+  top: 0.6rem;
+  right: 0.6rem;
+  display: grid;
+  gap: 0.4rem;
+}
+
+.map-buttons .icon-button {
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+}
+
+.rows {
+  display: grid;
+  gap: 0.5rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+
+.row.inactive {
+  opacity: 0.65;
+}
+
+.row-thumb {
+  display: grid;
+  place-items: center;
+  width: 64px;
+  height: 64px;
+  border-radius: 10px;
+  background: var(--panel-2);
+  object-fit: cover;
+}
+
+.row-text {
+  display: grid;
+  flex: 1 1 180px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.row-buttons {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.storage {
+  margin-bottom: 1.75rem;
+  padding: 1rem 1.25rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+
+.storage progress {
+  height: 10px;
+  border: 0;
+  border-radius: 5px;
+  background: var(--panel-2);
+  appearance: none;
+  overflow: hidden;
+}
+
+.storage progress::-webkit-progress-bar {
+  background: var(--panel-2);
+}
+
+.storage progress::-webkit-progress-value {
+  background: var(--accent);
+}
+
+.storage progress::-moz-progress-bar {
+  background: var(--accent);
+}
+
+.storage.warning {
+  border-color: #d9a441;
+}
+
+.storage.critical {
+  border-color: var(--danger);
+}
+
 /* ---------------------------------------------------------------- audit */
 .audit-filters {
   display: flex;

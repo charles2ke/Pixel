@@ -1,11 +1,12 @@
 // Pixel service worker: caches the app shell only, so the app installs and
 // opens offline. Photos, videos and every /api/ response are private to the
 // signed-in visitor and are never cached here.
-const VERSION = "pixel-v3";
+const VERSION = "pixel-v4";
 const SHELL = [
   "/",
   "/static/app.js",
   "/static/styles.css",
+  "/static/world.svg",
   "/manifest.webmanifest",
   "/static/icons/icon-192.png",
   "/static/icons/icon-512.png",
