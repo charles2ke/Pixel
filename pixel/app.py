@@ -160,7 +160,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     cleaned: dict[tuple[str, str], list[metadata.Patch] | None] = {}
     cleaned_lock = threading.Lock()
     #: Bound concurrent full-video scans separately from shared-photo rendering.
-    video_scan_slots = threading.BoundedSemaphore(1)
+    video_scan_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pixel-video-scan")
     shared_photo_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pixel-shared-photo")
     preview_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pixel-preview")
     last_purge = [float("-inf")]
@@ -402,7 +402,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(415, "This photo cannot be converted for display.")
         return Response(data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
-    def clean_video(request: Request, shared: SharedAlbum, item: dict[str, Any]) -> Response:
+    async def clean_video(request: Request, shared: SharedAlbum, item: dict[str, Any]) -> Response:
         """Stream a video through a share link with its metadata (such as places) blanked out."""
         path = store.safe_media_path(settings, item.get("path"))
         if path is None:
@@ -417,24 +417,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             cached = cache_key in cleaned
             patches = cleaned.get(cache_key)
         if not cached:
-            with video_scan_slots:
+
+            def scan() -> list[metadata.Patch] | None:
                 with cleaned_lock:
-                    cached = cache_key in cleaned
-                    patches = cleaned.get(cache_key)
-                if not cached:
-                    data = read_file(path, settings.share_token, ref)
-                    found_patches = metadata.location_free_patches(data, item.get("mime"))
-                    with cleaned_lock:
-                        if cache_key in cleaned:
-                            patches = cleaned[cache_key]
-                        else:
-                            while len(cleaned) >= MAX_CLEANED:
-                                del cleaned[next(iter(cleaned))]
-                            cleaned[cache_key] = found_patches
-                            patches = found_patches
+                    if cache_key in cleaned:
+                        return cleaned[cache_key]
+                data = read_file(path, settings.share_token, ref)
+                found_patches = metadata.location_free_patches(data, item.get("mime"))
+                with cleaned_lock:
+                    while len(cleaned) >= MAX_CLEANED:
+                        del cleaned[next(iter(cleaned))]
+                    cleaned[cache_key] = found_patches
+                return found_patches
+
+            patches = await asyncio.get_running_loop().run_in_executor(video_scan_pool, scan)
         if patches is None:
             raise HTTPException(415, "This video may contain location data and cannot be shared by link.")
-        raw = open_raw(
+        raw = await run_in_threadpool(
+            open_raw,
             settings.raw_url,
             settings.repo,
             ref,
@@ -1066,7 +1066,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 request, None, "view_shared_media", album=shared.album["_id"], media=media_id, share=share_id
             )
         if item.get("kind") == "video":
-            return await run_in_threadpool(clean_video, request, shared, item)
+            return await clean_video(request, shared, item)
         path = store.safe_media_path(settings, item.get("path"))
         return await rendered(
             path,

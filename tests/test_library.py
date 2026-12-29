@@ -999,6 +999,88 @@ def test_video_scan_semaphore_limits_first_time_downloads(
     second_client.close()
 
 
+def test_video_scan_burst_does_not_block_unrelated_requests(
+    owner: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    album = create_album(owner)
+    slow = upload(owner, album, "slow.mp4", place_video()).json()["id"]
+    cached = upload(owner, album, "cached.mp4", place_video(media=box(b"udta", b"cached"))).json()["id"]
+    share = owner.post(f"/api/albums/{album}/shares", json={"days": 1}).json()
+    assert open_link(owner, share["link"]).status_code == 200
+    slow_url = f"/api/shared/{share['id']}/media/{slow}/view"
+    cached_url = f"/api/shared/{share['id']}/media/{cached}/view"
+    cached_response = owner.get(cached_url)
+    assert cached_response.status_code == 200
+
+    original_open_raw = pixel.app.open_raw
+    original_granted = pixel.app.SharedAlbums.granted
+    scanning = threading.Event()
+    all_checked = threading.Event()
+    release = threading.Event()
+    lock = threading.Lock()
+    checked_count = 0
+    scan_count = 0
+
+    def pause_scan(*args, **kwargs):
+        nonlocal scan_count
+        if args[3].endswith(f"{slow}.mp4") and "range_header" not in kwargs:
+            with lock:
+                scan_count += 1
+            scanning.set()
+            if not release.wait(timeout=15):
+                raise RuntimeError("video scan wait timed out")
+        return original_open_raw(*args, **kwargs)
+
+    def track_granted(*args, **kwargs):
+        nonlocal checked_count
+        result = original_granted(*args, **kwargs)
+        with lock:
+            checked_count += 1
+            if checked_count == 42:
+                all_checked.set()
+        return result
+
+    monkeypatch.setattr(pixel.app, "open_raw", pause_scan)
+    monkeypatch.setattr(pixel.app.SharedAlbums, "granted", track_granted)
+    with ThreadPoolExecutor(max_workers=44) as pool:
+        jobs = [pool.submit(owner.get, slow_url) for _ in range(42)]
+        try:
+            assert scanning.wait(timeout=5)
+            assert all_checked.wait(timeout=10)
+            assert pool.submit(owner.get, "/api/session").result(timeout=3).status_code == 200
+            partial = pool.submit(owner.get, cached_url, headers={"Range": "bytes=0-9"}).result(timeout=3)
+            assert (partial.status_code, partial.content) == (206, cached_response.content[:10])
+            assert scan_count == 1
+        finally:
+            release.set()
+        assert all(job.result(timeout=15).status_code == 200 for job in jobs)
+    assert scan_count == 1
+
+
+def test_failed_video_scan_can_be_retried(owner: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    album = create_album(owner)
+    media = upload(owner, album, "video.mp4", place_video()).json()["id"]
+    share = owner.post(f"/api/albums/{album}/shares", json={"days": 1}).json()
+    assert open_link(owner, share["link"]).status_code == 200
+    original_open_raw = pixel.app.open_raw
+    attempts = 0
+
+    def fail_once(*args, **kwargs):
+        nonlocal attempts
+        if "range_header" not in kwargs:
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("scan failed")
+        return original_open_raw(*args, **kwargs)
+
+    monkeypatch.setattr(pixel.app, "open_raw", fail_once)
+    url = f"/api/shared/{share['id']}/media/{media}/view"
+    with pytest.raises(RuntimeError, match="scan failed"):
+        owner.get(url)
+    assert owner.get(url).status_code == 200
+    assert attempts == 2
+
+
 def test_video_cleaning_refuses_damaged_files() -> None:
     data = place_video()
     assert metadata.location_free_patches(data, "video/mp4")
