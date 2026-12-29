@@ -2352,6 +2352,14 @@ async function showMap() {
 }
 
 // ------------------------------------------------------------------- dates
+// A date taken as a datetime-local field wants it, showing the same time as formatTaken().
+function clockTime(value) {
+  const taken = value || "";
+  const time = Date.parse(taken);
+  if (!taken.endsWith("Z") || Number.isNaN(time)) return (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.exec(taken) || [""])[0];
+  return new Date(time - new Date(time).getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+}
+
 let datesIds = [];
 let fixingDates = false;
 
@@ -2363,8 +2371,7 @@ function openDates(ids) {
   if (!zones.children.length && Intl.supportedValuesOf) zones.append(...["UTC", ...Intl.supportedValuesOf("timeZone")].map((value) => el("option", { value })));
   $("#dates-form").reset();
   $("#dates-summary").textContent = ids.length === 1 && item ? `“${item.title}” — ${item.taken_at ? `taken ${formatTaken(item.taken_at)}` : "no date taken, sorted by its upload time"}.` : `${things(ids.length)} selected.`;
-  const clock = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.exec((item && item.taken_at) || "");
-  $("#dates-taken").value = clock ? clock[0] : "";
+  $("#dates-taken").value = item ? clockTime(item.taken_at) : "";
   $("#dates-zone").value = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
   $("#dates-error").hidden = true;
   showDatesMode();

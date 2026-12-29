@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import io
 import re
+import struct
 from collections.abc import Iterator
+from datetime import UTC, datetime
 
 import pytest
 from PIL import Image
@@ -227,6 +229,38 @@ def test_dates_are_corrected_for_one_photo_and_a_selection(
     expect(page.locator(".tile").first).to_have_attribute("title", "one")
     files = state.files(DATA_REPO)
     assert originals and all(files.get(path) == data for path, data in originals.items())
+    context.close()
+
+
+def test_setting_a_video_date_starts_from_the_time_shown(
+    stack: tuple[FakeGitHub, str], browser: Browser
+) -> None:
+    """Videos store UTC; the field must hold the viewer's local time, as the page shows it."""
+    _, base = stack
+    context, page = signed_in(browser, base, timezone_id="Europe/Paris")
+    album = make_album(page, "Clips")
+    recorded = int(
+        (datetime(2024, 7, 14, 16, 32, tzinfo=UTC) - datetime(1904, 1, 1, tzinfo=UTC)).total_seconds()
+    )
+    header = struct.pack(">I4sIII", 108, b"mvhd", 0, recorded, recorded) + bytes(88)
+    data = struct.pack(">I4s4sI", 16, b"ftyp", b"mp42", 0) + struct.pack(">I4s", 116, b"moov") + header
+    upload = page.request.post(
+        f"/api/albums/{album}/media",
+        multipart={"file": {"name": "clip.mp4", "mimeType": "video/mp4", "buffer": data}},
+        headers=CSRF,
+    )
+    assert upload.json()["taken_at"] == "2024-07-14T16:32:00Z"
+    open_album(page, album, 1)
+    page.locator("#select-button").click()
+    page.locator(".tile").click()
+    page.locator("#selection-dates").click()
+    expect(page.locator("#dates-summary")).to_contain_text("6:32")
+    expect(page.locator("#dates-taken")).to_have_value("2024-07-14T18:32")
+    page.locator("#dates-taken").fill("2023-07-14T18:32")
+    page.locator("#dates-submit").click()
+    expect(page.locator("#toast")).to_have_text("Corrected 1 photo or video")
+    items = page.request.get(f"/api/albums/{album}").json()["items"]
+    assert items[0]["taken_at"].startswith("2023-07-14T18:32") and not items[0]["taken_at"].endswith("Z")
     context.close()
 
 

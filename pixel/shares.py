@@ -27,6 +27,7 @@ from .store import (
     StoreError,
     album_media,
     check_id,
+    default_title,
     get_album,
     open_db,
     refresh,
@@ -121,7 +122,7 @@ class SharedAlbum:
 
     def public(self) -> dict[str, Any]:
         """Describe the album without anything that is only for repository members."""
-        fields = ("title", "description", "kind", "mime", "taken_at")
+        fields = ("description", "kind", "mime", "taken_at")
         return {
             "id": self.share["_id"],
             "title": self.album.get("title", ""),
@@ -130,6 +131,7 @@ class SharedAlbum:
             "items": [
                 {
                     "id": item.get("_id"),
+                    "title": self._title(item),
                     **{field: item.get(field) for field in fields},
                     "has_thumb": bool(item.get("thumb")),
                     "created_at": item.get("_created_at"),
@@ -137,6 +139,14 @@ class SharedAlbum:
                 for item in self.items
             ],
         }
+
+    @staticmethod
+    def _title(item: dict[str, Any]) -> str:
+        """The item's title, unless it is still the one taken from its file name."""
+        title = str(item.get("title") or "")
+        if title and title != default_title(str(item.get("filename") or "")):
+            return title
+        return "Video" if item.get("kind") == "video" else "Photo"
 
 
 class SharedAlbums:

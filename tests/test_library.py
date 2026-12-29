@@ -397,7 +397,8 @@ def test_a_share_link_opens_one_album_read_only(github: Github, full: Settings, 
             "Party",
             [placed],
         )
-        for private in ("latitude", "location", "uploaded_by", "charles2ke", "filename", "camera"):
+        assert shared.json()["items"][0]["title"] == "Photo"  # not "placed", from the file name
+        for private in ("placed", "latitude", "location", "uploaded_by", "charles2ke", "filename", "camera"):
             assert private not in shared.text
         for name in ("thumb", "view"):
             response = guest.get(f"{base}/{placed}/{name}")
@@ -448,6 +449,19 @@ def test_a_share_link_stops_at_revocation_and_expiry(
     monkeypatch.setattr(shares, "datetime", Later)
     assert owner.get(f"/api/shared/{second['id']}/media/{media}/thumb").status_code == 404
     assert open_link(owner, second["link"]).status_code == 404
+
+
+def test_share_links_show_given_titles_but_not_file_names(owner: TestClient) -> None:
+    album = create_album(owner)
+    photo = upload(owner, album, "Jane Doe passport.jpg", jpeg(), jpeg()).json()["id"]
+    upload(owner, album, "Jane Doe.mp4", place_video())
+    share = owner.post(f"/api/albums/{album}/shares", json={"days": 1}).json()
+    shared = open_link(owner, share["link"])
+    assert [item["title"] for item in shared.json()["items"]] == ["Photo", "Video"]
+    assert "Jane" not in shared.text
+    owner.patch(f"/api/media/{photo}", json={"title": "Cutting the cake"})
+    titles = [item["title"] for item in open_link(owner, share["link"]).json()["items"]]
+    assert titles == ["Cutting the cake", "Video"]
 
 
 def test_trashed_photos_leave_an_open_share_at_once(owner: TestClient) -> None:

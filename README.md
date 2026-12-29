@@ -77,7 +77,7 @@ token, because the people opening a link have none of their own.
 * *Share links* on the albums page (admins) lists every link and revokes them. Expiry and
   revocation are checked on every request.
 * Visitors see the album's title and description, and each item's title,
-  caption and date. They get no originals, file names, camera or location.
+  caption and date (a title that is still the file name shows as *Photo* or *Video*). They get no originals, file names, camera or location.
   Photos are sent as re-encoded JPEGs without their metadata (animated ones as a
   still picture). A video that carries a location track, or whose structure
   cannot be checked, is not sent at all.

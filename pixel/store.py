@@ -168,6 +168,11 @@ def clean_text(value: Any, *, limit: int, field: str, required: bool = False, mu
     return text
 
 
+def default_title(filename: str) -> str:
+    """The title of a new item, until someone gives it a better one."""
+    return filename.rsplit(".", 1)[0][:MAX_TITLE] or filename
+
+
 def clean_filename(name: str | None) -> str:
     base = (name or "").replace("\\", "/").rsplit("/", 1)[-1]
     base = re.sub(r"[\x00-\x1f\x7f\"]", "", base).strip()
@@ -583,7 +588,7 @@ def add_media(
 
         document = {
             "album": album["_id"],
-            "title": name.rsplit(".", 1)[0][:MAX_TITLE] or name,
+            "title": default_title(name),
             "filename": name,
             "kind": kind,
             "mime": mime,
