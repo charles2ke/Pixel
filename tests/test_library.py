@@ -219,10 +219,25 @@ def test_dates_of_a_selection_can_be_shifted_and_given_a_time_zone(owner: TestCl
     assert change(timezone="-03:30")[0][winter] == "2024-01-14T13:00:00-03:30"
 
 
+def test_repeating_a_date_correction_does_not_shift_twice(owner: TestClient) -> None:
+    media = upload(owner, create_album(owner), "a.jpg", photo()).json()["id"]
+
+    def shift(change_id: str) -> str:
+        body = {"ids": [media], "shift_minutes": 60, "change_id": change_id}
+        response = owner.post("/api/media/dates", json=body)
+        assert response.status_code == 200, response.text
+        return response.json()["items"][0]["taken_at"]
+
+    first = shift("a" * 32)
+    assert shift("a" * 32) == first
+    assert shift("b" * 32) != first
+
+
 @pytest.mark.parametrize(
     "changes",
     [
         {},
+        {"shift_minutes": 5, "change_id": "again"},
         {"taken_at": "soon"},
         {"taken_at": "1500-01-01T00:00"},
         {"taken_at": "2024-01-01T00:00Z"},

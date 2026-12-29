@@ -2434,10 +2434,13 @@ function clockTime(value) {
 
 let datesIds = [];
 let fixingDates = false;
+// Names one correction, so that saving it again after a lost answer does not apply it twice.
+let datesAttempt = { change: "", id: "" };
 
 function openDates(ids) {
   if (!ids.length || !state.album || fixingDates) return;
   datesIds = ids;
+  datesAttempt = { change: "", id: "" };
   const item = state.items.find((entry) => entry.id === ids[0]);
   const zones = $("#dates-zones");
   if (!zones.children.length && Intl.supportedValuesOf) zones.append(...["UTC", ...Intl.supportedValuesOf("timeZone")].map((value) => el("option", { value })));
@@ -2485,6 +2488,10 @@ async function submitDates(event) {
   if (fixingDates || !state.album) return;
   const albumId = state.album.id;
   const change = datesChange();
+  if (datesAttempt.change !== JSON.stringify(change)) {
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    datesAttempt = { change: JSON.stringify(change), id: Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("") };
+  }
   let done = 0;
   let changed = 0;
   let skipped = 0;
@@ -2492,7 +2499,7 @@ async function submitDates(event) {
   setDatesBusy(true);
   try {
     for (const ids of chunked(datesIds, BULK_CHUNK)) {
-      const result = await api("/api/media/dates", { method: "POST", json: { ids, ...change } });
+      const result = await api("/api/media/dates", { method: "POST", json: { ids, ...change, change_id: datesAttempt.id } });
       done += ids.length;
       changed += result.items.length;
       skipped += result.skipped;

@@ -251,6 +251,14 @@ def test_dates_are_corrected_for_one_photo_and_a_selection(
     page.locator("#selection-dates").click()
     page.locator("#dates-mode").select_option("shift")
     page.locator("#dates-days").fill("60")
+
+    def lose_answer(route: Route) -> None:
+        route.fetch()  # the server applies the correction, but the browser never hears of it
+        route.abort()
+
+    page.route("**/api/media/dates", lose_answer, times=1)
+    page.locator("#dates-submit").click()
+    expect(page.locator("#dates-error")).to_be_visible()
     page.locator("#dates-submit").click()
     expect(page.locator("#toast")).to_have_text("Corrected 2 photos and videos")
     expect(page.locator(".tile").first).to_have_attribute("title", "one")
@@ -459,6 +467,9 @@ def test_share_link_opens_without_github_until_revoked(
     assert not [url for url in addresses if secret in url.split("#")[0]]
     assert guest.request.get(f"/api/albums/{album}").status == 401
     assert guest.request.get("/api/timeline").status == 401
+
+    guest.goto(link)
+    expect(guest.get_by_role("heading", name="Wedding")).to_be_visible()
 
     page.goto("/#/shares")
     expect(page.locator(".row")).to_contain_text("Wedding")

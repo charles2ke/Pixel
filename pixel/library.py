@@ -142,7 +142,9 @@ def correct_dates(db: GitDb, ids: Any, changes: dict[str, Any]) -> tuple[list[di
     ``taken_at`` sets the clock time, ``shift_minutes`` moves it, ``timezone``
     says in which zone the clock was (keeping the time it showed) and ``reset``
     returns to what the file says. Only documents change, never the files. Items
-    without a date taken are skipped when there is no time to shift.
+    without a date taken are skipped when there is no time to shift. A request
+    repeated with the same ``change_id`` (its answer got lost) is not applied to
+    an item twice.
     """
     wanted = clean_ids(ids)
     reset = changes.get("reset") is True
@@ -162,6 +164,9 @@ def correct_dates(db: GitDb, ids: Any, changes: dict[str, Any]) -> tuple[list[di
     zone = _zone(changes["timezone"]) if changes.get("timezone") else None
     if not reset and exact is None and not shift and zone is None:
         raise StoreError("nothing to change")
+    change_id = changes.get("change_id")
+    if change_id is not None and not (isinstance(change_id, str) and re.fullmatch("[0-9a-f]{32}", change_id)):
+        raise StoreError("the change id must be 32 hexadecimal digits")
 
     with WRITE_LOCK:
         refresh(db, MEDIA)
@@ -169,7 +174,11 @@ def correct_dates(db: GitDb, ids: Any, changes: dict[str, Any]) -> tuple[list[di
         batch = db.batch(f"pixel: correct the date of {len(items)} item(s)")
         changed: list[dict[str, Any]] = []
         skipped = 0
+        pending = False
         for item in items:
+            if change_id is not None and item.get("date_change") == change_id:
+                changed.append(item)
+                continue
             document = dict(item)
             if reset:
                 if "taken_original" in document:
@@ -199,9 +208,12 @@ def correct_dates(db: GitDb, ids: Any, changes: dict[str, Any]) -> tuple[list[di
                 text = moment.replace(microsecond=0).isoformat()
                 document["taken_at"] = text.replace("+00:00", "Z") if utc_video else text
             if document != item:
+                if change_id is not None:
+                    document["date_change"] = change_id
                 batch.put(MEDIA, item["_id"], document)
                 changed.append(document)
-        if changed:
+                pending = True
+        if pending:
             batch.commit()
     return changed, skipped
 
