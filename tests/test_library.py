@@ -837,6 +837,135 @@ def test_shared_photo_semaphore_blocks_third_download_until_render_finishes(
     assert third_download.is_set()
 
 
+def test_share_snapshot_reload_does_not_block_unrelated_requests(
+    owner: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    album = create_album(owner)
+    media = upload(owner, album, "photo.jpg", jpeg(), jpeg()).json()["id"]
+    share = owner.post(f"/api/albums/{album}/shares", json={"days": 1}).json()
+    assert open_link(owner, share["link"]).status_code == 200
+    assert owner.patch(f"/api/media/{media}", json={"title": "Changed"}).status_code == 200
+
+    reading = threading.Event()
+    queued = threading.Event()
+    release = threading.Event()
+    lock = threading.Lock()
+    submissions = 0
+    reads = 0
+    original_read = pixel.app.SharedAlbums._read
+    original_submit = ThreadPoolExecutor.submit
+
+    def pause_read(db, share_id):
+        nonlocal reads
+        reads += 1
+        reading.set()
+        if not release.wait(timeout=15):
+            raise RuntimeError("snapshot wait timed out")
+        return original_read(db, share_id)
+
+    def track_submit(executor, fn, *args, **kwargs):
+        nonlocal submissions
+        result = original_submit(executor, fn, *args, **kwargs)
+        if executor._thread_name_prefix == "pixel-share-snapshot":
+            with lock:
+                submissions += 1
+                if submissions == 43:
+                    queued.set()
+        return result
+
+    monkeypatch.setattr(pixel.app.SharedAlbums, "_read", staticmethod(pause_read))
+    monkeypatch.setattr(ThreadPoolExecutor, "submit", track_submit)
+    base = f"/api/shared/{share['id']}/media/{media}"
+    with ThreadPoolExecutor(max_workers=44) as pool:
+        jobs = [pool.submit(owner.get, f"{base}/{'thumb' if i % 2 else 'view'}") for i in range(42)]
+        jobs.append(pool.submit(open_link, owner, share["link"]))
+        try:
+            assert reading.wait(timeout=5)
+            assert queued.wait(timeout=10)
+            assert pool.submit(owner.get, "/api/session").result(timeout=3).status_code == 200
+        finally:
+            release.set()
+        assert all(job.result(timeout=15).status_code == 200 for job in jobs)
+    assert reads == 1
+
+
+def test_cancelled_share_open_preserves_throttle_reservations(
+    owner: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import HTTPException, Response
+    from starlette.requests import Request
+
+    album = create_album(owner)
+    share = owner.post(f"/api/albums/{album}/shares", json={"days": 1}).json()
+    reading = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    original_read = pixel.app.SharedAlbums._read
+    original_finish = pixel.app.LoginThrottle.finish
+
+    def pause_read(db, share_id):
+        reading.set()
+        if not release.wait(timeout=15):
+            raise RuntimeError("snapshot wait timed out")
+        return original_read(db, share_id)
+
+    def track_finish(throttle, client, *, failed):
+        original_finish(throttle, client, failed=failed)
+        if failed:
+            finished.set()
+
+    monkeypatch.setattr(pixel.app.SharedAlbums, "_read", staticmethod(pause_read))
+    monkeypatch.setattr(pixel.app.LoginThrottle, "finish", track_finish)
+    route = next(
+        route for route in owner.app.routes if getattr(route, "path", "") == "/api/shared/{share_id}/open"
+    )
+
+    def request():
+        return Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": f"/api/shared/{share['id']}/open",
+                "headers": [],
+                "client": ("127.0.0.2", 1234),
+            }
+        )
+
+    async def exercise():
+        def open_attempt():
+            return asyncio.create_task(
+                route.endpoint(request(), Response(), share["id"], {"secret": "wrong"})
+            )
+
+        first = open_attempt()
+        tasks = []
+        try:
+            assert await asyncio.to_thread(reading.wait, 5)
+            tasks = [open_attempt() for _ in range(29)]
+            await asyncio.sleep(0)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            with pytest.raises(HTTPException) as blocked:
+                await route.endpoint(request(), Response(), share["id"], {"secret": "wrong"})
+            assert blocked.value.status_code == 429
+            tasks[0].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await tasks[0]
+            replacement = open_attempt()
+            tasks.append(replacement)
+            await asyncio.sleep(0)
+            assert not replacement.done()
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            release.set()
+        assert await asyncio.to_thread(finished.wait, 5)
+
+    asyncio.run(exercise())
+
+
 def test_shared_photo_burst_does_not_block_unrelated_requests(
     owner: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -162,6 +162,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     #: Bound concurrent full-video scans separately from shared-photo rendering.
     video_scan_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pixel-video-scan")
     shared_photo_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pixel-shared-photo")
+    share_snapshot_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pixel-share-snapshot")
     preview_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pixel-preview")
     last_purge = [float("-inf")]
     audit_log = AuditLog(settings)
@@ -1007,20 +1008,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         record(request, who, "revoke_share", album=share.get("album"), share=share["_id"])
         return {"ok": True}
 
-    @app.post("/api/shared/{share_id}/open", dependencies=[Depends(csrf)])
     def open_share(
-        request: Request, response: Response, share_id: str, payload: dict[str, Any] = Body(...)
+        request: Request, response: Response, share_id: str, secret: str, address: str | None
     ) -> dict[str, Any]:
         """Show a shared album to anyone holding its link."""
-        secret = payload.get("secret")
-        if not isinstance(secret, str) or not secret or len(secret) > 128:
-            raise HTTPException(422, "the share link is incomplete")
-        address = client_ip(request)
-        wait = share_throttle.reserve(address)
-        if wait:
-            raise HTTPException(
-                429, "Too many attempts. Try again later.", headers={"Retry-After": str(wait)}
-            )
         failed = False
         try:
             shared = shared_albums.open(share_id, secret)
@@ -1041,13 +1032,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         record(request, None, "open_share", album=shared.album["_id"], share=share_id)
         return shared.public()
 
+    @app.post("/api/shared/{share_id}/open", dependencies=[Depends(csrf)])
+    async def open_shared_album(
+        request: Request, response: Response, share_id: str, payload: dict[str, Any] = Body(...)
+    ) -> dict[str, Any]:
+        secret = payload.get("secret")
+        if not isinstance(secret, str) or not secret or len(secret) > 128:
+            raise HTTPException(422, "the share link is incomplete")
+        address = client_ip(request)
+        wait = share_throttle.reserve(address)
+        if wait:
+            raise HTTPException(
+                429, "Too many attempts. Try again later.", headers={"Retry-After": str(wait)}
+            )
+        try:
+            task = share_snapshot_pool.submit(open_share, request, response, share_id, secret, address)
+        except BaseException:
+            share_throttle.finish(address, failed=False)
+            raise
+
+        def finish_cancelled(future: Any) -> None:
+            if future.cancelled():
+                share_throttle.finish(address, failed=False)
+
+        task.add_done_callback(finish_cancelled)
+        return await asyncio.wrap_future(task)
+
     def shared_item(request: Request, share_id: str, media_id: str) -> tuple[SharedAlbum, dict[str, Any]]:
         shared = shared_albums.granted(share_id, request.cookies.get(SHARE_COOKIE))
         return shared, shared.item(media_id)
 
     @app.get("/api/shared/{share_id}/media/{media_id}/thumb")
     async def shared_thumb(request: Request, share_id: str, media_id: str) -> Response:
-        shared, item = await run_in_threadpool(shared_item, request, share_id, media_id)
+        shared, item = await asyncio.get_running_loop().run_in_executor(
+            share_snapshot_pool, shared_item, request, share_id, media_id
+        )
         path = store.safe_media_path(settings, item.get("thumb"))
         return await rendered(
             path,
@@ -1059,7 +1078,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/shared/{share_id}/media/{media_id}/view")
     async def shared_view(request: Request, share_id: str, media_id: str) -> Response:
-        shared, item = await run_in_threadpool(shared_item, request, share_id, media_id)
+        shared, item = await asyncio.get_running_loop().run_in_executor(
+            share_snapshot_pool, shared_item, request, share_id, media_id
+        )
         range_header = request.headers.get("range")
         if not range_header or range_header.replace(" ", "") == "bytes=0-":
             record(
