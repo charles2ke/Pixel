@@ -82,6 +82,12 @@ token, because the people opening a link have none of their own.
   still picture). WebM videos are refused until their metadata can be safely
   sanitized. A video that carries a location track, or whose structure cannot
   be checked, is not sent at all.
+  Share links currently reject videos containing `mvex`, `mfra`, `edts`,
+  `tref` or `tapt` containers until their children can be validated.
+  QuickTime MOV files using `mhlr` handler classes or self-contained `alis`
+  references are also refused (HTTP 415); these layouts are not yet supported
+  by the share-link sanitizer. This restriction does not change repository
+  collaborators' access to the original files.
 * Opening a link, a refused link and each photo or video viewed are in the
   visitor log, when that is configured.
 * Anyone who gets hold of a link can use it, and can save what they see.

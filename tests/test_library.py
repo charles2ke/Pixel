@@ -881,6 +881,32 @@ def test_video_cleaning_blanks_handler_name_and_rejects_bad_headers() -> None:
         assert metadata.location_free_patches(video_with_handler(bad_header), "video/mp4") is None
 
 
+@pytest.mark.parametrize(
+    ("kind", "playback_child"),
+    [(b"mvex", b"trex"), (b"mfra", b"tfra"), (b"edts", b"elst"), (b"tref", b"hint"), (b"tapt", b"clef")],
+)
+def test_shared_videos_reject_unvalidated_containers(
+    owner: TestClient, kind: bytes, playback_child: bytes
+) -> None:
+    album = create_album(owner)
+    private = box(b"udta", box(b"\xa9xyz", b"+48.8584+002.2945/"))
+    for contents in (b"", box(playback_child, bytes(24)), private):
+        container = box(kind, contents)
+        if kind == b"mfra":
+            data = place_video() + container
+        else:
+            handler = box(b"mdia", box(b"hdlr", bytes(8) + b"vide" + bytes(13)))
+            movie = container if kind == b"mvex" else box(b"trak", handler + container)
+            data = box(b"ftyp", b"mp42" + bytes(4)) + box(b"moov", movie) + box(b"mdat", bytes(range(20)))
+        assert metadata.location_free_patches(data, "video/mp4") is None
+        media = upload(owner, album, f"{kind.decode()}.mp4", data).json()["id"]
+        share = owner.post(f"/api/albums/{album}/shares", json={"days": 1}).json()
+        assert open_link(owner, share["link"]).status_code == 200
+        url = f"/api/shared/{share['id']}/media/{media}/view"
+        assert owner.get(url).status_code == 415
+        assert owner.get(url, headers={"Range": "bytes=0-9"}).status_code == 415
+
+
 def test_video_cleaning_blanks_metadata_nested_in_moof_traf() -> None:
     private = b"fragment-metadata-location" * 1024
     fragment = box(

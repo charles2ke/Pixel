@@ -325,9 +325,9 @@ def _blank_boxes(
                 patches, payload + 24, payload_end - payload - 24
             ):
                 return False
-        elif kind in (b"sbgp", b"sgpd"):
-            # Group descriptions have opaque, type-specific payloads that may
-            # carry metadata; do not expose a box we cannot inspect safely.
+        elif kind in (b"mvex", b"mfra", b"edts", b"tref", b"tapt", b"sbgp", b"sgpd"):
+            # These containers and group descriptions have no validated
+            # playback-only layout here; do not expose their opaque payloads.
             return False
         elif kind == b"stsd":
             if not _blank_sample_descriptions(data, payload, payload_end, patches):
