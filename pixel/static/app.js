@@ -2106,7 +2106,7 @@ async function showSearch(query) {
         if (words.value.trim()) params.set("q", words.value.trim());
         if (from.value) params.set("from", from.value);
         if (to.value) params.set("to", to.value);
-        if (!params.size) toast("Type something to look for, or choose dates.", "error");
+        if (!params.toString()) toast("Type something to look for, or choose dates.", "error");
         else location.hash = `#/search?${params}`;
       },
     },
@@ -2247,7 +2247,19 @@ function renderMap(items) {
   const points = items.map((item) => ({ item, x: item.longitude + 180, y: 90 - item.latitude }));
   const land = new URL("world.svg", document.querySelector('link[rel="stylesheet"][href$="styles.css"]').href).href;
   const markers = svg("g");
-  const map = svg("svg", { id: "map", class: "map", role: "group", "aria-label": "Map of photos and videos", preserveAspectRatio: "xMidYMid meet" }, svg("image", { href: land, ...MAP_WORLD }), markers);
+  const instructions = el("p", {
+    id: "map-instructions",
+    class: "muted small",
+    text: "Tab to focus the map, then use arrow keys to pan.",
+  });
+  const map = svg("svg", {
+    id: "map",
+    class: "map",
+    role: "group",
+    "aria-label": "Map of photos and videos",
+    "aria-describedby": "map-instructions",
+    preserveAspectRatio: "xMidYMid meet",
+  }, svg("image", { href: land, ...MAP_WORLD }), markers);
   const summary = el("p", { id: "map-summary", class: "muted small", "aria-live": "polite" });
   const grid = el("div", { class: "media-grid" });
   const more = el("button", { class: "button ghost load-more", type: "button", text: "Show more" });
@@ -2300,7 +2312,19 @@ function renderMap(items) {
     move(mapFrame(view.x + (view.width - w) / 2, view.y + (view.height - h) / 2, w, h));
   };
   let drag = null;
-  map.setAttribute("tabindex", "-1");
+  map.setAttribute("tabindex", "0");
+  map.addEventListener("keydown", (event) => {
+    const direction = {
+      ArrowLeft: [-1, 0],
+      ArrowRight: [1, 0],
+      ArrowUp: [0, -1],
+      ArrowDown: [0, 1],
+    }[event.key];
+    if (!direction || event.target !== map) return;
+    event.preventDefault();
+    const [dx, dy] = direction;
+    move(mapFrame(view.x + dx * view.width * 0.1, view.y + dy * view.height * 0.1, view.width, view.height));
+  });
   map.addEventListener("pointerdown", (event) => {
     if (event.isPrimary && event.button === 0) drag = { x: event.clientX, y: event.clientY, view, moved: false };
   });
@@ -2335,6 +2359,7 @@ function renderMap(items) {
         button("map-all", "Show every place", "⤢", () => move(mapAround(points))),
       ),
     ),
+    instructions,
     summary,
     grid,
     more,
@@ -2884,7 +2909,7 @@ async function route() {
   try {
     if (shared) {
       await showShared(shared);
-      if (ticket === routeTicket && mediaId) syncViewer(mediaId);
+      if (ticket === routeTicket && state.view === "shared" && mediaId) syncViewer(mediaId);
       return;
     }
     if (!state.session.access.can_view) {

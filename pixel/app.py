@@ -11,7 +11,7 @@ import secrets
 import threading
 import time
 from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from datetime import date as Date
@@ -153,9 +153,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     login_throttle = LoginThrottle()
     share_throttle = LoginThrottle(limit=30)
     shared_albums = SharedAlbums(settings)
-    #: Path of a video -> the patches that remove its metadata (``None``: impossible).
-    cleaned: dict[str, list[tuple[int, bytes]] | None] = {}
+    #: (immutable commit, path) -> patches removing video metadata (``None``: unsafe).
+    cleaned: dict[tuple[str, str], list[tuple[int, bytes]] | None] = {}
     cleaned_lock = threading.Lock()
+    #: Bound concurrent full-video scans separately from shared-photo rendering.
+    video_scan_slots = threading.BoundedSemaphore(1)
+    shared_photo_slots = threading.BoundedSemaphore(2)
     last_purge = [float("-inf")]
     audit_log = AuditLog(settings)
     anonymous_db = store.open_db(settings, None)
@@ -363,15 +366,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         headers = {"Content-Disposition": disposition("attachment", filename), "Cache-Control": "no-store"}
         return StreamingResponse(archive.stream_zip(entries), media_type="application/zip", headers=headers)
 
-    def read_file(path: str | None, token: str | None) -> bytes:
+    def read_file(path: str | None, token: str | None, ref: str | None = None) -> bytes:
         if path is None:
             raise HTTPException(404, "not available")
-        raw = open_raw(settings.raw_url, settings.repo, settings.branch, path, token)
+        raw = open_raw(settings.raw_url, settings.repo, ref or settings.branch, path, token)
         return b"".join(raw.iter_bytes())
 
-    def rendered(path: str | None, token: str | None, size: int) -> Response:
+    def rendered(
+        path: str | None,
+        token: str | None,
+        size: int,
+        *,
+        slots: threading.BoundedSemaphore | None = None,
+    ) -> Response:
         """Send a photo as a JPEG without metadata that every browser can show."""
-        data = images.render(read_file(path, token), size)
+        with slots if slots is not None else nullcontext():
+            data = images.render(read_file(path, token), size)
         if data is None:
             raise HTTPException(415, "This photo cannot be converted for display.")
         return Response(data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
@@ -381,19 +391,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         path = store.safe_media_path(settings, item.get("path"))
         if path is None:
             raise HTTPException(404, "not available")
-        with cleaned_lock:  # one at a time: the whole file is read once to find the metadata
-            if path not in cleaned:
-                data = read_file(path, settings.share_token)
-                while len(cleaned) >= MAX_CLEANED:
-                    del cleaned[next(iter(cleaned))]
-                cleaned[path] = metadata.location_free_patches(data, item.get("mime"))
-            patches = cleaned[path]
+        share_db = shared_albums.db
+        if share_db is None:
+            raise HTTPException(404, "not available")
+        # Pin both the metadata scan and the subsequent range stream to one
+        # immutable commit; the branch may move between those two requests.
+        ref = share_db.resolve_ref(refresh=True)
+        cache_key = (ref, path)
+        with cleaned_lock:
+            cached = cache_key in cleaned
+            patches = cleaned.get(cache_key)
+        if not cached:
+            with video_scan_slots:
+                with cleaned_lock:
+                    cached = cache_key in cleaned
+                    patches = cleaned.get(cache_key)
+                if not cached:
+                    data = read_file(path, settings.share_token, ref)
+                    found_patches = metadata.location_free_patches(data, item.get("mime"))
+                    with cleaned_lock:
+                        if cache_key in cleaned:
+                            patches = cleaned[cache_key]
+                        else:
+                            while len(cleaned) >= MAX_CLEANED:
+                                del cleaned[next(iter(cleaned))]
+                            cleaned[cache_key] = found_patches
+                            patches = found_patches
         if patches is None:
             raise HTTPException(415, "This video may contain location data and cannot be shared by link.")
         raw = open_raw(
             settings.raw_url,
             settings.repo,
-            settings.branch,
+            ref,
             path,
             settings.share_token,
             range_header=request.headers.get("range"),
@@ -938,7 +967,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def shared_thumb(request: Request, share_id: str, media_id: str) -> Response:
         _, item = shared_item(request, share_id, media_id)
         path = store.safe_media_path(settings, item.get("thumb"))
-        return rendered(path, settings.share_token, images.THUMB_SIZE)
+        return rendered(
+            path,
+            settings.share_token,
+            images.THUMB_SIZE,
+            slots=shared_photo_slots,
+        )
 
     @app.get("/api/shared/{share_id}/media/{media_id}/view")
     def shared_view(request: Request, share_id: str, media_id: str) -> Response:
@@ -951,7 +985,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if item.get("kind") == "video":
             return clean_video(request, item)
         path = store.safe_media_path(settings, item.get("path"))
-        return rendered(path, settings.share_token, images.PREVIEW_SIZE)
+        return rendered(
+            path,
+            settings.share_token,
+            images.PREVIEW_SIZE,
+            slots=shared_photo_slots,
+        )
 
     # -------------------------------------------------------------- audit
     @app.get("/api/audit")

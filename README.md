@@ -79,8 +79,9 @@ token, because the people opening a link have none of their own.
 * Visitors see the album's title and description, and each item's title,
   caption and date (a title that is still the file name shows as *Photo* or *Video*). They get no originals, file names, camera or location.
   Photos are sent as re-encoded JPEGs without their metadata (animated ones as a
-  still picture). A video that carries a location track, or whose structure
-  cannot be checked, is not sent at all.
+  still picture). WebM videos are refused until their metadata can be safely
+  sanitized. A video that carries a location track, or whose structure cannot
+  be checked, is not sent at all.
 * Opening a link, a refused link and each photo or video viewed are in the
   visitor log, when that is configured.
 * Anyone who gets hold of a link can use it, and can save what they see.

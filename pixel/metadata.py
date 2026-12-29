@@ -108,7 +108,8 @@ def location_free_patches(data: bytes, mime: str | None) -> list[tuple[int, byte
     damaged, of another format, or carries a telemetry track (GoPro, DJI, ...).
     """
     if mime == "video/webm":
-        return None if b"LOCATION" in data.upper() else []
+        # WebM metadata is not described by a fixed, safely blankable box layout.
+        return None
     if mime not in _MOVIES:
         return None
     patches: list[tuple[int, bytes]] = []
@@ -147,9 +148,127 @@ _PLAYABLE: dict[bytes, dict | None] = {
         b"mvhd": None,
         b"mvex": None,
         b"iods": None,
-        b"trak": {b"tkhd": None, b"edts": None, b"tref": None, b"tapt": None, b"mdia": None},
+        b"trak": {
+            b"tkhd": None,
+            b"edts": None,
+            b"tref": None,
+            b"tapt": None,
+            b"mdia": {
+                b"mdhd": None,
+                b"hdlr": None,
+                b"minf": {
+                    b"vmhd": None,
+                    b"smhd": None,
+                    b"hmhd": None,
+                    b"nmhd": None,
+                    b"dinf": {b"dref": None},
+                    b"stbl": {
+                        b"stsd": None,
+                        b"stts": None,
+                        b"ctts": None,
+                        b"stsc": None,
+                        b"stsz": None,
+                        b"stz2": None,
+                        b"stco": None,
+                        b"co64": None,
+                        b"stss": None,
+                        b"sdtp": None,
+                        b"sbgp": None,
+                        b"sgpd": None,
+                        b"subs": None,
+                        b"senc": None,
+                        b"saiz": None,
+                        b"saio": None,
+                    },
+                },
+            },
+        },
     },
 }
+
+_VISUAL_SAMPLE_ENTRIES = {
+    b"avc1",
+    b"avc2",
+    b"avc3",
+    b"avc4",
+    b"hvc1",
+    b"hev1",
+    b"hev2",
+    b"mp4v",
+    b"vp08",
+    b"vp09",
+    b"av01",
+    b"encv",
+    b"dav1",
+    b"dvav",
+    b"dva1",
+    b"apcn",
+    b"apch",
+    b"apcs",
+    b"apco",
+    b"ap4h",
+    b"ap4x",
+    b"jpeg",
+}
+_AUDIO_SAMPLE_ENTRIES = {
+    b"mp4a",
+    b"ac-3",
+    b"ec-3",
+    b"Opus",
+    b"alac",
+    b"fLaC",
+    b"enca",
+    b"ac-4",
+    b"mlpa",
+    b"dtsc",
+    b"dtse",
+    b"dtsh",
+    b"dtsl",
+    b"twos",
+    b"sowt",
+    b"lpcm",
+    b"raw ",
+    b"samr",
+    b"sawb",
+    b"ulaw",
+    b"alaw",
+}
+_SAMPLE_ENTRY_BOXES: dict[bytes, dict | None] = {
+    kind: None
+    for kind in (
+        b"avcC",
+        b"hvcC",
+        b"vvcC",
+        b"av1C",
+        b"vpcC",
+        b"esds",
+        b"btrt",
+        b"pasp",
+        b"colr",
+        b"clap",
+        b"fiel",
+        b"gama",
+        b"mdcv",
+        b"clli",
+        b"ccst",
+        b"dac3",
+        b"dec3",
+        b"dOps",
+        b"dfLa",
+        b"alac",
+        b"chan",
+        b"enda",
+        b"frma",
+        b"schm",
+        b"tenc",
+    )
+}
+_SAMPLE_ENTRY_BOXES.update(
+    {
+        b"sinf": {b"frma": None, b"schm": None, b"schi": {b"tenc": None}},
+        b"wave": {b"esds": None, b"frma": None, b"enda": None},
+    }
+)
 
 
 def _blank_boxes(
@@ -160,6 +279,22 @@ def _blank_boxes(
         if kind not in keep:
             patches.append((position + 4, b"free"))
             patches.append((payload, bytes(payload_end - payload)))
+        elif kind in (b"sbgp", b"sgpd"):
+            # Group descriptions have opaque, type-specific payloads that may
+            # carry metadata; do not expose a box we cannot inspect safely.
+            return False
+        elif kind == b"stsd":
+            if not _blank_sample_descriptions(data, payload, payload_end, patches):
+                return False
+        elif kind == b"dref":
+            if not _safe_data_references(data, payload, payload_end):
+                return False
+        elif kind == b"colr" and keep is _SAMPLE_ENTRY_BOXES:
+            if data[payload : payload + 4] in (b"prof", b"rICC"):
+                patches.append((position + 4, b"free"))
+                patches.append((payload, bytes(payload_end - payload)))
+            elif (data[payload : payload + 4], payload_end - payload) not in ((b"nclx", 11), (b"nclc", 10)):
+                return False
         else:
             inner = keep[kind]
             if kind == b"trak" and not _plain_track(data, payload, payload_end):
@@ -170,17 +305,59 @@ def _blank_boxes(
     return position == end
 
 
+def _blank_sample_descriptions(data: bytes, start: int, end: int, patches: list[tuple[int, bytes]]) -> bool:
+    """Keep known codec entries and blank unknown child boxes inside sample descriptions."""
+    if start + 8 > end:
+        return False
+    count = _uint(data, start + 4, 4)
+    if count > _MAX_ENTRIES:
+        return False
+    entries = list(_boxes(data, start + 8, end))
+    if len(entries) != count or (entries and entries[-1][2] != end) or (not entries and start + 8 != end):
+        return False
+    for kind, payload, payload_end in entries:
+        if kind in _VISUAL_SAMPLE_ENTRIES:
+            prefix = 78
+        elif kind in _AUDIO_SAMPLE_ENTRIES:
+            if payload + 10 > payload_end:
+                return False
+            version = _uint(data, payload + 8, 2)
+            prefix = {0: 28, 1: 44, 2: 64}.get(version, -1)
+            if prefix < 0:
+                return False
+        else:
+            return False
+        if payload + prefix > payload_end:
+            return False
+        if kind in _VISUAL_SAMPLE_ENTRIES:
+            patches.append((payload + 42, bytes(32)))
+        if not _blank_boxes(data, payload + prefix, payload_end, _SAMPLE_ENTRY_BOXES, patches):
+            return False
+    return True
+
+
+def _safe_data_references(data: bytes, start: int, end: int) -> bool:
+    """Accept only self-contained URL references, never an opaque external path."""
+    if start + 8 > end:
+        return False
+    count = _uint(data, start + 4, 4)
+    entries = list(_boxes(data, start + 8, end))
+    if count != len(entries) or (entries and entries[-1][2] != end) or (not entries and start + 8 != end):
+        return False
+    return all(
+        kind == b"url " and data[payload : payload + 4] == b"\x00\x00\x00\x01" and payload + 4 == payload_end
+        for kind, payload, payload_end in entries
+    )
+
+
 def _plain_track(data: bytes, start: int, end: int) -> bool:
-    """Whether a track holds pictures, sound, a time code or harmless timed metadata."""
+    """Whether a track holds pictures, sound or a time code."""
     media = _box(data, start, end, b"mdia")
     handler = _box(data, *media, b"hdlr") if media else None
     if media is None or handler is None:
         return False
     kind = data[handler[0] + 8 : handler[0] + 12]
-    if kind in (b"vide", b"soun", b"tmcd"):
-        return True
-    body = data[media[0] : media[1]]
-    return kind == b"meta" and b"mebx" in body and b"location" not in body.lower()
+    return kind in (b"vide", b"soun", b"tmcd")
 
 
 # ------------------------------------------------------------- containers
@@ -262,7 +439,7 @@ def _boxes(data: bytes, start: int, end: int):
             header = 16
         elif size == 0:
             size = end - position
-        if size < header:
+        if size < header or position + size > end:
             return
         yield kind, position + header, min(position + size, end)
         position += size

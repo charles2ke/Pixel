@@ -819,13 +819,13 @@ def restore_media(settings: Settings, db: GitDb, ids: Any) -> list[dict[str, Any
 def _purge(settings: Settings, db: GitDb, items: list[dict[str, Any]]) -> None:
     files = [path for item in items for path in media_files(settings, item)]
     label = _describe(items)
+    existing = _existing_files(db, files)
+    if existing:
+        commit_files(db, {}, sorted(existing), message=f"pixel: permanently delete files of {label}")
     batch = db.batch(f"pixel: permanently delete {label}")
     for item in items:
         batch.delete(TRASH, item["_id"])
     batch.commit()
-    existing = _existing_files(db, files)
-    if existing:
-        commit_files(db, {}, sorted(existing), message=f"pixel: permanently delete files of {label}")
 
 
 def purge_media(settings: Settings, db: GitDb, ids: Any) -> list[dict[str, Any]]:

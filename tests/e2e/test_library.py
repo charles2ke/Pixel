@@ -87,6 +87,9 @@ def audited(page: Page) -> list[str]:
 def test_search_and_timeline_span_albums(stack: tuple[FakeGitHub, str], browser: Browser) -> None:
     _, base = stack
     context, page = signed_in(browser, base)
+    page.evaluate(
+        "() => Object.defineProperty(URLSearchParams.prototype, 'size', { configurable: true, value: undefined })"
+    )
     summer = make_album(page, "Summer")
     winter = make_album(page, "Winter")
     upload_photo(page, summer, "beach.jpg", dated_photo(0, "2024:07:14 12:00:00"), 0)
@@ -101,6 +104,8 @@ def test_search_and_timeline_span_albums(stack: tuple[FakeGitHub, str], browser:
 
     page.goto("/#/")
     page.locator("#search-link").click()
+    page.locator("#search-submit").click()
+    expect(page.locator("#toast")).to_have_text("Type something to look for, or choose dates.")
     page.locator("#search-text").fill("summer BEACH")
     page.locator("#search-submit").click()
     expect(page.locator("#search-summary")).to_have_text("1 photo or video, newest first.")
@@ -176,6 +181,39 @@ def test_map_gathers_photos_by_place(stack: tuple[FakeGitHub, str], browser: Bro
     expect(markers).to_have_count(0)
     page.locator("#map-all").click()
     expect(markers).to_have_count(3)
+    map = page.locator("#map")
+    assert map.get_attribute("tabindex") == "0"
+    assert map.get_attribute("aria-label") == "Map of photos and videos"
+    assert map.get_attribute("aria-describedby") == "map-instructions"
+    expect(page.locator("#map-instructions")).to_have_text(
+        "Tab to focus the map, then use arrow keys to pan."
+    )
+    page.get_by_role("link", name="‹ Albums").focus()
+    page.keyboard.press("Tab")
+    expect(map).to_be_focused()
+    assert map.evaluate("(node) => node.matches(':focus-visible')")
+    assert map.evaluate("(node) => getComputedStyle(node).outlineStyle") == "solid"
+    for key in ("ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"):
+        previous = map.get_attribute("viewBox")
+        page.keyboard.press(key)
+        assert map.get_attribute("viewBox") != previous
+    for key, axis, at_start in (
+        ("ArrowLeft", 0, True),
+        ("ArrowUp", 1, True),
+        ("ArrowRight", 0, False),
+        ("ArrowDown", 1, False),
+    ):
+        for _ in range(50):
+            view = tuple(float(value) for value in (map.get_attribute("viewBox") or "").split())
+            limit = 360 if axis == 0 else 180
+            at_edge = view[axis] < 1e-6 if at_start else view[axis] + view[axis + 2] > limit - 1e-6
+            if at_edge:
+                break
+            page.keyboard.press(key)
+        assert at_edge
+        previous = map.get_attribute("viewBox")
+        page.keyboard.press(key)
+        assert map.get_attribute("viewBox") == previous
     assert not problems
     context.close()
 
@@ -365,6 +403,13 @@ def test_share_link_opens_without_github_until_revoked(
     guest.go_back()
     expect(guest.locator("#lightbox")).to_be_hidden()
     expect(guest.get_by_role("heading", name="Wedding")).to_be_visible()
+
+    shared_id = link.split("#/shared/", 1)[1].split("/", 1)[0]
+    media_id = guest.locator(".tile").first.get_attribute("data-id")
+    assert media_id
+    guest.evaluate("(hash) => { location.hash = hash; }", f"#/shared/{shared_id}/invalid/{media_id}")
+    expect(guest.get_by_role("heading", name="This link does not work")).to_be_visible()
+    expect(guest.locator("#lightbox")).to_be_hidden()
 
     # The secret stays out of request addresses, and the link opens nothing else.
     secret = link.rsplit("/", 1)[1]

@@ -5,7 +5,9 @@ from __future__ import annotations
 import io
 import json
 import struct
+import threading
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -13,8 +15,10 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
+import pixel.app
 from pixel import images, metadata, store
 from pixel.config import Settings
+from pixel.github import commit_files
 from tests.conftest import AUDIT_REPO, DATA_REPO, FRIEND, OWNER, SHARE, STRANGER, jpeg, make_client, sign_in
 from tests.fake_github import FakeGitHub
 from tests.test_api import create_album, exif, movie, photo, upload
@@ -504,9 +508,273 @@ def test_shared_videos_play_without_their_location(owner: TestClient) -> None:
     assert owner.get(f"/api/shared/{share['id']}/media/{telemetry}/view").status_code == 415
 
 
+def test_shared_video_scan_and_stream_use_one_immutable_revision(
+    github: Github, owner: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    album = create_album(owner)
+    original = place_video()
+    media = upload(owner, album, "a.mp4", original).json()["id"]
+    share = owner.post(f"/api/albums/{album}/shares", json={"days": 1}).json()
+    open_link(owner, share["link"])
+
+    documents = github[0].files(DATA_REPO)
+    path = json.loads(documents[f"data/media/{media}.json"])["path"]
+    replacement = place_video(media=box(b"udta", b"new-private-location"))
+    db = store.open_db(owner.app.state.settings, OWNER)
+    open_raw = pixel.app.open_raw
+    swapped = False
+
+    def replace_after_scan(*args, **kwargs):
+        nonlocal swapped
+        raw = open_raw(*args, **kwargs)
+        if not swapped and kwargs.get("range_header") is None:
+            swapped = True
+            commit_files(db, {path: replacement}, message="test: replace video at same path")
+        return raw
+
+    monkeypatch.setattr("pixel.app.open_raw", replace_after_scan)
+    url = f"/api/shared/{share['id']}/media/{media}/view"
+    first = owner.get(url)
+    assert first.status_code == 200
+    assert first.content.endswith(bytes(range(200)))
+    assert b"new-private-location" not in first.content
+
+    second = owner.get(url)
+    assert second.status_code == 200
+    assert b"new-private-location" not in second.content
+
+
+def test_video_cleaning_does_not_hold_cache_lock_during_download(
+    owner: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    album = create_album(owner)
+    first_id = upload(owner, album, "first.mp4", place_video()).json()["id"]
+    second_id = upload(owner, album, "second.mp4", place_video(media=box(b"udta", b"second"))).json()["id"]
+    assert first_id != second_id
+    share = owner.post(f"/api/albums/{album}/shares", json={"days": 1}).json()
+    open_link(owner, share["link"])
+    second_url = f"/api/shared/{share['id']}/media/{second_id}/view"
+    assert owner.get(second_url).status_code == 200
+
+    original_open_raw = pixel.app.open_raw
+    waiting = threading.Event()
+    release = threading.Event()
+    opened_raw = []
+
+    def pause_first(*args, **kwargs):
+        raw = original_open_raw(*args, **kwargs)
+        opened_raw.append(raw)
+        if args[3].endswith(f"{first_id}.mp4") and kwargs.get("range_header") is None:
+            waiting.set()
+            release.wait(timeout=5)
+        return raw
+
+    monkeypatch.setattr("pixel.app.open_raw", pause_first)
+    from starlette.requests import Request
+
+    route = next(
+        route
+        for route in owner.app.routes
+        if getattr(route, "path", None) == "/api/shared/{share_id}/media/{media_id}/view"
+    )
+    cookie = owner.cookies.get("pixel_share")
+
+    def view(media_id: str):
+        path = f"/api/shared/{share['id']}/media/{media_id}/view"
+        request = Request(
+            {
+                "type": "http",
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": path,
+                "raw_path": path.encode(),
+                "query_string": b"",
+                "headers": [(b"cookie", f"pixel_share={cookie}".encode())],
+                "client": ("127.0.0.1", 12345),
+                "server": ("testserver", 80),
+            }
+        )
+        return route.endpoint(request, share["id"], media_id)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(view, first_id)
+        assert waiting.wait(timeout=3)
+        second = pool.submit(view, second_id)
+        try:
+            response = second.result(timeout=3)
+        finally:
+            release.set()
+        assert response.status_code == 200
+        first_response = first.result(timeout=5)
+        assert first_response.status_code == 200
+    for raw in opened_raw:
+        raw.response.close()
+
+
+def test_shared_photo_semaphore_blocks_third_download_until_render_finishes(
+    owner: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    album = create_album(owner)
+    photos = [
+        upload(owner, album, f"{index}.jpg", jpeg(color), jpeg(color)).json()["id"]
+        for index, color in enumerate(("red", "green", "blue"))
+    ]
+    share = owner.post(f"/api/albums/{album}/shares", json={"days": 1}).json()
+    open_link(owner, share["link"])
+
+    original_open_raw = pixel.app.open_raw
+    original_render = images.render
+    render_lock = threading.Lock()
+    render_count = 0
+    two_rendering = threading.Event()
+    third_download = threading.Event()
+    release = threading.Event()
+
+    def track_download(*args, **kwargs):
+        if args[3].endswith(f"{photos[2]}.jpg"):
+            third_download.set()
+        return original_open_raw(*args, **kwargs)
+
+    def pause_render(data, size):
+        nonlocal render_count
+        with render_lock:
+            render_count += 1
+            number = render_count
+        if number <= 2:
+            if number == 2:
+                two_rendering.set()
+            release.wait(timeout=5)
+        return original_render(data, size)
+
+    monkeypatch.setattr("pixel.app.open_raw", track_download)
+    monkeypatch.setattr("pixel.app.images.render", pause_render)
+    clients = [TestClient(owner.app) for _ in range(3)]
+    for client in clients:
+        client.cookies.update(owner.cookies)
+    urls = [f"/api/shared/{share['id']}/media/{media}/view" for media in photos]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first = pool.submit(clients[0].get, urls[0])
+        second = pool.submit(clients[1].get, urls[1])
+        assert two_rendering.wait(timeout=3)
+        third = pool.submit(clients[2].get, urls[2])
+        try:
+            assert not third_download.wait(timeout=0.2)
+        finally:
+            release.set()
+        results = [first.result(timeout=5), second.result(timeout=5), third.result(timeout=5)]
+    for client in clients:
+        client.close()
+    assert [response.status_code for response in results] == [200, 200, 200]
+    assert third_download.is_set()
+
+
+def test_video_scan_semaphore_limits_first_time_downloads(
+    owner: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    album = create_album(owner)
+    first_id = upload(owner, album, "first.mp4", place_video()).json()["id"]
+    second_id = upload(owner, album, "second.mp4", place_video(media=box(b"udta", b"second"))).json()["id"]
+    assert first_id != second_id
+    share = owner.post(f"/api/albums/{album}/shares", json={"days": 1}).json()
+    open_link(owner, share["link"])
+
+    original_open_raw = pixel.app.open_raw
+    first_started = threading.Event()
+    second_started = threading.Event()
+    release = threading.Event()
+
+    def pause_first(*args, **kwargs):
+        if kwargs.get("range_header") is None:
+            if args[3].endswith(f"{first_id}.mp4"):
+                first_started.set()
+                release.wait(timeout=5)
+            elif args[3].endswith(f"{second_id}.mp4"):
+                second_started.set()
+        return original_open_raw(*args, **kwargs)
+
+    monkeypatch.setattr("pixel.app.open_raw", pause_first)
+    first_client = TestClient(owner.app)
+    second_client = TestClient(owner.app)
+    first_client.cookies.update(owner.cookies)
+    second_client.cookies.update(owner.cookies)
+    first_url = f"/api/shared/{share['id']}/media/{first_id}/view"
+    second_url = f"/api/shared/{share['id']}/media/{second_id}/view"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(first_client.get, first_url)
+        assert first_started.wait(timeout=3)
+        second = pool.submit(second_client.get, second_url)
+        try:
+            assert not second_started.wait(timeout=0.2)
+        finally:
+            release.set()
+        assert first.result(timeout=5).status_code == 200
+        assert second.result(timeout=5).status_code == 200
+    first_client.close()
+    second_client.close()
+
+
 def test_video_cleaning_refuses_damaged_files() -> None:
     data = place_video()
     assert metadata.location_free_patches(data, "video/mp4")
     assert metadata.location_free_patches(data + b"junk", "video/mp4") is None
     assert metadata.location_free_patches(data[:60], "video/mp4") is None
     assert metadata.location_free_patches(b"\x1a\x45\xdf\xa3 LOCATION", "video/webm") is None
+    assert metadata.location_free_patches(b"\x1a\x45\xdf\xa3 harmless-looking", "video/webm") is None
+    assert (
+        metadata.location_free_patches(place_video(b"meta", box(b"mebx", b"gps coordinates")), "video/mp4")
+        is None
+    )
+
+
+def test_video_cleaning_blanks_metadata_nested_in_mdia() -> None:
+    private = b"nested-metadata-location"
+    minf = box(
+        b"minf",
+        box(b"vmhd", bytes(12))
+        + box(b"dinf", box(b"udta", private))
+        + box(
+            b"stbl",
+            box(b"stsd", bytes(8)) + box(b"udta", private),
+        )
+        + box(b"udta", private),
+    )
+    data = place_video(media=minf)
+    patches = metadata.location_free_patches(data, "video/mp4")
+    assert patches is not None
+    clean = b"".join(metadata.patched((data,), 0, patches))
+    assert private not in clean
+    assert b"vmhd" in clean and b"stsd" in clean
+
+
+def test_video_cleaning_refuses_ambiguous_sample_metadata() -> None:
+    prefix = bytearray(78)
+    prefix[42:50] = b"private!"
+    entry = box(
+        b"avc1",
+        bytes(prefix) + box(b"avcC", b"codec") + box(b"udta", b"private") + box(b"colr", b"profprivate"),
+    )
+    sample_description = box(b"stsd", bytes(4) + struct.pack(">I", 1) + entry)
+    sample_table = box(b"stbl", sample_description)
+    minf = box(b"minf", box(b"vmhd", bytes(12)) + sample_table)
+    data = place_video(media=minf)
+    patches = metadata.location_free_patches(data, "video/mp4")
+    assert patches is not None
+    clean = b"".join(metadata.patched((data,), 0, patches))
+    assert b"private" not in clean and b"avcC" in clean
+
+    unknown_entry = box(b"loca", bytes(78))
+    unsafe_description = box(b"stsd", bytes(4) + struct.pack(">I", 1) + unknown_entry)
+    for kind in (b"sbgp", b"sgpd"):
+        ambiguous = box(b"stbl", sample_description + box(kind, bytes(16)))
+        unsafe_data = place_video(media=box(b"minf", box(b"vmhd", bytes(12)) + ambiguous))
+        assert metadata.location_free_patches(unsafe_data, "video/mp4") is None
+    unsafe_data = place_video(media=box(b"minf", box(b"vmhd", bytes(12)) + box(b"stbl", unsafe_description)))
+    assert metadata.location_free_patches(unsafe_data, "video/mp4") is None
+
+
+def test_video_cleaning_refuses_external_data_references() -> None:
+    external_url = box(b"url ", bytes(4) + b"https://private.example/video")
+    references = box(b"dref", bytes(4) + struct.pack(">I", 1) + external_url)
+    media_info = box(b"minf", box(b"dinf", references))
+    assert metadata.location_free_patches(place_video(media=media_info), "video/mp4") is None

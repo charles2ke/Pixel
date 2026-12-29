@@ -769,6 +769,42 @@ def test_move_keeps_copies_when_metadata_commit_reports_an_error(
     assert commits[0][1] == {}
 
 
+def test_purge_keeps_trash_documents_until_file_cleanup_succeeds(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    media_id = store.new_id()
+    path = f"media/album/{media_id}.jpg"
+    item = {"_id": media_id, "path": path}
+    committed: list[object] = []
+
+    class Batch:
+        @staticmethod
+        def delete(*_args: object) -> None:
+            committed.append("delete")
+
+        @staticmethod
+        def commit() -> None:
+            committed.append("commit")
+
+    class Db:
+        @staticmethod
+        def batch(_message: str) -> Batch:
+            return Batch()
+
+    monkeypatch.setattr(store, "media_files", lambda _settings, _item, _action="delete": [path])
+    monkeypatch.setattr(store, "_existing_files", lambda _db, _paths: {path: "blob-sha"})
+
+    def fail_cleanup(*_args: object, **_kwargs: object) -> None:
+        raise GitDbError("GitHub temporarily unavailable")
+
+    monkeypatch.setattr(store, "commit_files", fail_cleanup)
+
+    with pytest.raises(GitDbError, match="temporarily unavailable"):
+        store._purge(settings, Db(), [item])
+
+    assert committed == []
+
+
 def test_selected_media_can_be_deleted_together(github: tuple[FakeGitHub, str], client: TestClient) -> None:
     state, _ = github
     sign_in(client, OWNER)
