@@ -17,7 +17,7 @@ from PIL import Image
 
 pytest.importorskip("playwright")
 
-from playwright.sync_api import Browser, Page, expect  # noqa: E402
+from playwright.sync_api import Browser, Page, Route, expect  # noqa: E402
 
 from pixel.app import create_app  # noqa: E402
 from pixel.config import Settings  # noqa: E402
@@ -267,6 +267,43 @@ def test_dates_are_corrected_for_one_photo_and_a_selection(
     expect(page.locator(".tile").first).to_have_attribute("title", "one")
     files = state.files(DATA_REPO)
     assert originals and all(files.get(path) == data for path, data in originals.items())
+    context.close()
+
+
+def test_timeline_months_stay_descending_across_pages(
+    stack: tuple[FakeGitHub, str], browser: Browser
+) -> None:
+    _, base = stack
+    context, page = signed_in(browser, base, timezone_id="America/Los_Angeles")
+    video = {
+        "id": "video",
+        "title": "video",
+        "album": "album",
+        "album_title": "Test",
+        "kind": "video",
+        "taken_at": "2024-08-01T01:00:00Z",
+        "has_thumb": False,
+    }
+    photo_item = {
+        "id": "photo",
+        "title": "camera",
+        "album": "album",
+        "album_title": "Test",
+        "kind": "photo",
+        "taken_at": "2024-08-01T00:00:00",
+        "has_thumb": False,
+    }
+
+    def timeline_page(route: Route) -> None:
+        request = route.request
+        item, next_page = (video, 1) if "start=1" not in request.url else (photo_item, None)
+        route.fulfill(json={"items": [item], "total": 2, "next": next_page})
+
+    page.route("**/api/timeline*", timeline_page)
+    page.goto("/#/timeline")
+    expect(page.locator("section[data-month] h2")).to_have_text(["July 2024"])
+    page.locator("#timeline-more").click()
+    expect(page.locator("section[data-month] h2")).to_have_text(["August 2024", "July 2024"])
     context.close()
 
 

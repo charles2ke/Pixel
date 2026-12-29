@@ -113,6 +113,7 @@ class SharedAlbum:
     share: dict[str, Any]
     album: dict[str, Any]
     items: list[dict[str, Any]]
+    revision: str
 
     def item(self, media_id: str) -> dict[str, Any]:
         for item in self.items:
@@ -218,15 +219,17 @@ class SharedAlbums:
             share_id = check_id(share_id, "share")
         except StoreError as exc:
             raise _unavailable() from exc
-        share = db.collection(SHARES).get(share_id, fresh=True)
+        revision = db.resolve_ref(refresh=True)
+        snapshot = db.at(revision)
+        share = snapshot.collection(SHARES).get(share_id, fresh=True)
         if share is None or not _active(share):
             raise _unavailable()
-        refresh(db, ALBUMS)
+        refresh(snapshot, ALBUMS)
         try:
-            album = get_album(db, str(share.get("album")))
+            album = get_album(snapshot, str(share.get("album")))
         except StoreError as exc:
             raise _unavailable() from exc
-        return SharedAlbum(share, album, album_media(db, album["_id"]))
+        return SharedAlbum(share, album, album_media(snapshot, album["_id"]), revision)
 
 
 def _unavailable() -> StoreError:

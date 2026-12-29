@@ -100,8 +100,23 @@ def location(data: bytes, mime: str | None) -> tuple[float, float] | None:
     )
 
 
-def location_free_patches(data: bytes, mime: str | None) -> list[tuple[int, bytes]] | None:
-    """Return ``(offset, replacement)`` patches that drop a video's metadata, sizes unchanged.
+Patch = tuple[int, bytes | int]
+_MAX_PATCHES = 4096
+
+
+def _add_patch(patches: list[Patch], offset: int, replacement: bytes | int) -> bool:
+    """Add a bounded patch entry without retaining a payload-sized copy."""
+    if len(patches) >= _MAX_PATCHES:
+        return False
+    patches.append((offset, replacement))
+    return True
+
+
+def location_free_patches(data: bytes, mime: str | None) -> list[Patch] | None:
+    """Return patches that drop a video's metadata, sizes unchanged.
+
+    Small replacements are bytes; large erased regions are ``(offset, length)``
+    integer ranges so patch lists do not duplicate each region's contents.
 
     Only the boxes playback needs are kept; user data, metadata and vendor boxes
     become blank ``free`` boxes. ``None`` means the file cannot be cleaned: it is
@@ -112,7 +127,7 @@ def location_free_patches(data: bytes, mime: str | None) -> list[tuple[int, byte
         return None
     if mime not in _MOVIES:
         return None
-    patches: list[tuple[int, bytes]] = []
+    patches: list[Patch] = []
     try:
         if not _blank_boxes(data, 0, len(data), _PLAYABLE, patches):
             return None
@@ -121,16 +136,21 @@ def location_free_patches(data: bytes, mime: str | None) -> list[tuple[int, byte
     return patches
 
 
-def patched(chunks: Iterable[bytes], start: int, patches: list[tuple[int, bytes]]) -> Iterator[bytes]:
+def patched(chunks: Iterable[bytes], start: int, patches: list[Patch]) -> Iterator[bytes]:
     """Apply ``patches`` (see :func:`location_free_patches`) to a stream beginning at ``start``."""
     position = start
     for chunk in chunks:
         end = position + len(chunk)
         for offset, replacement in patches:
-            first, last = max(offset, position), min(offset + len(replacement), end)
+            length = replacement if isinstance(replacement, int) else len(replacement)
+            first, last = max(offset, position), min(offset + length, end)
             if first < last:
                 changed = bytearray(chunk)
-                changed[first - position : last - position] = replacement[first - offset : last - offset]
+                if isinstance(replacement, bytes):
+                    value = replacement[first - offset : last - offset]
+                else:
+                    value = bytes(last - first)
+                changed[first - position : last - position] = value
                 chunk = bytes(changed)
         yield chunk
         position = end
@@ -141,7 +161,20 @@ _PLAYABLE: dict[bytes, dict | None] = {
     b"ftyp": None,
     b"styp": None,
     b"mdat": None,
-    b"moof": None,
+    b"moof": {
+        b"mfhd": None,
+        b"traf": {
+            b"tfhd": None,
+            b"trun": None,
+            b"tfdt": None,
+            b"sdtp": None,
+            b"sbgp": None,
+            b"sgpd": None,
+            b"senc": None,
+            b"saiz": None,
+            b"saio": None,
+        },
+    },
     b"sidx": None,
     b"mfra": None,
     b"moov": {
@@ -272,13 +305,15 @@ _SAMPLE_ENTRY_BOXES.update(
 
 
 def _blank_boxes(
-    data: bytes, start: int, end: int, keep: dict[bytes, dict | None], patches: list[tuple[int, bytes]]
+    data: bytes, start: int, end: int, keep: dict[bytes, dict | None], patches: list[Patch]
 ) -> bool:
     position = start
     for kind, payload, payload_end in _boxes(data, start, end):
         if kind not in keep:
-            patches.append((position + 4, b"free"))
-            patches.append((payload, bytes(payload_end - payload)))
+            if not _add_patch(patches, position + 4, b"free"):
+                return False
+            if not _add_patch(patches, payload, payload_end - payload):
+                return False
         elif kind in (b"sbgp", b"sgpd"):
             # Group descriptions have opaque, type-specific payloads that may
             # carry metadata; do not expose a box we cannot inspect safely.
@@ -291,8 +326,10 @@ def _blank_boxes(
                 return False
         elif kind == b"colr" and keep is _SAMPLE_ENTRY_BOXES:
             if data[payload : payload + 4] in (b"prof", b"rICC"):
-                patches.append((position + 4, b"free"))
-                patches.append((payload, bytes(payload_end - payload)))
+                if not _add_patch(patches, position + 4, b"free"):
+                    return False
+                if not _add_patch(patches, payload, payload_end - payload):
+                    return False
             elif (data[payload : payload + 4], payload_end - payload) not in ((b"nclx", 11), (b"nclc", 10)):
                 return False
         else:
@@ -305,7 +342,7 @@ def _blank_boxes(
     return position == end
 
 
-def _blank_sample_descriptions(data: bytes, start: int, end: int, patches: list[tuple[int, bytes]]) -> bool:
+def _blank_sample_descriptions(data: bytes, start: int, end: int, patches: list[Patch]) -> bool:
     """Keep known codec entries and blank unknown child boxes inside sample descriptions."""
     if start + 8 > end:
         return False
@@ -330,7 +367,8 @@ def _blank_sample_descriptions(data: bytes, start: int, end: int, patches: list[
         if payload + prefix > payload_end:
             return False
         if kind in _VISUAL_SAMPLE_ENTRIES:
-            patches.append((payload + 42, bytes(32)))
+            if not _add_patch(patches, payload + 42, 32):
+                return False
         if not _blank_boxes(data, payload + prefix, payload_end, _SAMPLE_ENTRY_BOXES, patches):
             return False
     return True

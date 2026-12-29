@@ -747,6 +747,40 @@ def test_video_cleaning_blanks_metadata_nested_in_mdia() -> None:
     assert b"vmhd" in clean and b"stsd" in clean
 
 
+def test_video_cleaning_blanks_metadata_nested_in_moof_traf() -> None:
+    private = b"fragment-metadata-location" * 1024
+    fragment = box(
+        b"moof",
+        box(b"traf", box(b"tfhd", bytes(16)) + box(b"udta", private)),
+    )
+    data = place_video() + fragment
+    patches = metadata.location_free_patches(data, "video/mp4")
+    assert patches is not None
+    assert any(isinstance(replacement, int) and replacement >= len(private) for _, replacement in patches)
+    assert all(isinstance(replacement, (bytes, int)) for _, replacement in patches)
+    clean = b"".join(metadata.patched((data,), 0, patches))
+    assert private not in clean
+    assert b"traf" in clean
+    assert b"tfhd" in clean
+    for kind in (b"sbgp", b"sgpd"):
+        unsafe_fragment = box(
+            b"moof",
+            box(b"traf", box(b"tfhd", bytes(16)) + box(kind, bytes(16))),
+        )
+        assert metadata.location_free_patches(place_video() + unsafe_fragment, "video/mp4") is None
+
+
+def test_video_cleaning_bounds_patch_count() -> None:
+    many_unknown_boxes = b"".join(box(b"loca", b"x" * 8) for _ in range(2100))
+    assert metadata.location_free_patches(place_video() + many_unknown_boxes, "video/mp4") is None
+
+    prefix = bytes(78)
+    entries = b"".join(box(b"avc1", prefix + box(b"loca", b"x" * 8)) for _ in range(2100))
+    nested = box(b"stsd", bytes(4) + struct.pack(">I", 2100) + entries)
+    unsafe = place_video(media=box(b"minf", box(b"vmhd", bytes(12)) + box(b"stbl", nested)))
+    assert metadata.location_free_patches(unsafe, "video/mp4") is None
+
+
 def test_video_cleaning_refuses_ambiguous_sample_metadata() -> None:
     prefix = bytearray(78)
     prefix[42:50] = b"private!"

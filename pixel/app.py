@@ -154,11 +154,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     share_throttle = LoginThrottle(limit=30)
     shared_albums = SharedAlbums(settings)
     #: (immutable commit, path) -> patches removing video metadata (``None``: unsafe).
-    cleaned: dict[tuple[str, str], list[tuple[int, bytes]] | None] = {}
+    cleaned: dict[tuple[str, str], list[metadata.Patch] | None] = {}
     cleaned_lock = threading.Lock()
     #: Bound concurrent full-video scans separately from shared-photo rendering.
     video_scan_slots = threading.BoundedSemaphore(1)
     shared_photo_slots = threading.BoundedSemaphore(2)
+    preview_slots = threading.BoundedSemaphore(2)
     last_purge = [float("-inf")]
     audit_log = AuditLog(settings)
     anonymous_db = store.open_db(settings, None)
@@ -282,6 +283,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if request.headers.get(CSRF_HEADER) != "1":
             raise HTTPException(403, "missing request header")
 
+    def mutation(call: Any) -> Any:
+        """Run a store mutation, invalidating share snapshots on success or ambiguous GitHub failure."""
+        try:
+            result = call()
+        except GitDbError:
+            shared_albums.clear()
+            raise
+        shared_albums.clear()
+        return result
+
     def read_limited(upload: UploadFile, limit: int) -> bytes | None:
         data = upload.file.read(limit + 1)
         return None if len(data) > limit else data
@@ -378,25 +389,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         size: int,
         *,
         slots: threading.BoundedSemaphore | None = None,
+        ref: str | None = None,
     ) -> Response:
         """Send a photo as a JPEG without metadata that every browser can show."""
         with slots if slots is not None else nullcontext():
-            data = images.render(read_file(path, token), size)
+            data = images.render(read_file(path, token, ref), size)
         if data is None:
             raise HTTPException(415, "This photo cannot be converted for display.")
         return Response(data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
-    def clean_video(request: Request, item: dict[str, Any]) -> Response:
+    def clean_video(request: Request, shared: SharedAlbum, item: dict[str, Any]) -> Response:
         """Stream a video through a share link with its metadata (such as places) blanked out."""
         path = store.safe_media_path(settings, item.get("path"))
         if path is None:
             raise HTTPException(404, "not available")
-        share_db = shared_albums.db
-        if share_db is None:
+        if shared_albums.db is None:
             raise HTTPException(404, "not available")
-        # Pin both the metadata scan and the subsequent range stream to one
-        # immutable commit; the branch may move between those two requests.
-        ref = share_db.resolve_ref(refresh=True)
+        # The album snapshot and every stream for it stay on the same immutable
+        # commit, even if the branch moves while the guest is browsing.
+        ref = shared.revision
         cache_key = (ref, path)
         with cleaned_lock:
             cached = cache_key in cleaned
@@ -444,10 +455,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def purge_trash(request: Request, who: Viewer) -> None:
         try:
             purged = store.purge_expired(settings, who.db)
-        except (GitDbError, store.StoreError) as exc:
+        except GitDbError as exc:
+            shared_albums.clear()
+            log.warning("could not empty the trash: %s", exc)
+            return
+        except store.StoreError as exc:
             log.warning("could not empty the trash: %s", exc)
             return
         if purged:
+            shared_albums.clear()
             record(request, who, "purge_expired", count=purged)
 
     def viewer_clock(offset: int, name: str | None) -> ZoneInfo | None:
@@ -470,8 +486,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.middleware("http")
     async def security_headers(request: Request, call_next: Any) -> Response:
         response: Response = await call_next(request)
-        if request.method not in ("GET", "HEAD") and not request.url.path.startswith("/api/shared/"):
-            shared_albums.clear()  # deleted, moved and revoked things leave share links at once
         response.headers.setdefault("Content-Security-Policy", CSP)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
@@ -613,7 +627,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/albums", dependencies=[Depends(csrf)], status_code=201)
     def create_album(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         who = require_write(request, viewer(request))
-        album = store.create_album(who.db, payload.get("title"), payload.get("description"), who.login or "")
+        album = mutation(
+            lambda: store.create_album(
+                who.db, payload.get("title"), payload.get("description"), who.login or ""
+            )
+        )
         record(request, who, "create_album", album=album.get("_id"))
         return store.public_album(album)
 
@@ -631,14 +649,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         changes = {key: payload[key] for key in ("title", "description", "cover") if key in payload}
         if not changes:
             raise HTTPException(422, "nothing to change")
-        found = store.update_album(who.db, album_id, changes)
+        found = mutation(lambda: store.update_album(who.db, album_id, changes))
         record(request, who, "update_album", album=found["_id"], fields=",".join(sorted(changes)))
         return store.public_album(found)
 
     @app.delete("/api/albums/{album_id}", dependencies=[Depends(csrf)])
     def remove_album(request: Request, album_id: str, with_media: bool = False) -> dict[str, Any]:
         who = require_write(request, viewer(request))
-        deleted = store.delete_album(settings, who.db, album_id, with_media=with_media, actor=who.login or "")
+        deleted = mutation(
+            lambda: store.delete_album(
+                settings, who.db, album_id, with_media=with_media, actor=who.login or ""
+            )
+        )
         record(request, who, "trash_album", album=album_id, count=deleted)
         return {"ok": True, "deleted": deleted}
 
@@ -683,15 +705,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if data is None:
             raise HTTPException(413, "the file is too large")
         thumb_data = read_limited(thumb, store.MAX_THUMB_BYTES) if thumb is not None else None
-        item, created = store.add_media(
-            who.db,
-            settings,
-            album_id,
-            filename=file.filename,
-            data=data,
-            thumb=thumb_data,
-            actor=who.login or "",
-        )
+        try:
+            item, created = store.add_media(
+                who.db,
+                settings,
+                album_id,
+                filename=file.filename,
+                data=data,
+                thumb=thumb_data,
+                actor=who.login or "",
+            )
+        except GitDbError:
+            shared_albums.clear()
+            raise
+        if created:
+            shared_albums.clear()
         if created:
             record(request, who, "upload", album=item["album"], media=item["_id"], size=item["size"])
         else:
@@ -701,7 +729,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.delete("/api/media/{media_id}", dependencies=[Depends(csrf)])
     def remove_media(request: Request, media_id: str) -> dict[str, bool]:
         who = require_write(request, viewer(request))
-        item = store.delete_media(settings, who.db, media_id, who.login or "")
+        item = mutation(lambda: store.delete_media(settings, who.db, media_id, who.login or ""))
         record(request, who, "trash_media", album=item.get("album"), media=media_id)
         return {"ok": True}
 
@@ -711,7 +739,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         changes = {key: payload[key] for key in ("title", "description") if key in payload}
         if not changes:
             raise HTTPException(422, "nothing to change")
-        item = store.update_media(who.db, media_id, changes)
+        item = mutation(lambda: store.update_media(who.db, media_id, changes))
         record(
             request,
             who,
@@ -726,14 +754,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def move_media(request: Request, album_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, int]:
         who = require_write(request, viewer(request))
         target = payload.get("album")
-        items = store.move_media(settings, who.db, album_id, payload.get("ids"), target)
+        try:
+            items = store.move_media(settings, who.db, album_id, payload.get("ids"), target)
+        except GitDbError:
+            shared_albums.clear()
+            raise
+        if items:
+            shared_albums.clear()
         record(request, who, "move_media", album=album_id, target=target, count=len(items))
         return {"moved": len(items)}
 
     @app.post("/api/albums/{album_id}/media/delete", dependencies=[Depends(csrf)])
     def remove_many(request: Request, album_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, int]:
         who = require_write(request, viewer(request))
-        items = store.delete_media_many(settings, who.db, album_id, payload.get("ids"), who.login or "")
+        try:
+            items = store.delete_media_many(settings, who.db, album_id, payload.get("ids"), who.login or "")
+        except GitDbError:
+            shared_albums.clear()
+            raise
+        if items:
+            shared_albums.clear()
         record(request, who, "trash_media", album=album_id, count=len(items))
         return {"deleted": len(items)}
 
@@ -761,7 +801,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if item.get("mime") not in store.PREVIEW_TYPES:
             raise HTTPException(404, "not available")
         record(request, who, "view_media", album=item.get("album"), media=item["_id"])
-        return rendered(store.safe_media_path(settings, item.get("path")), who.token, images.PREVIEW_SIZE)
+        return rendered(
+            store.safe_media_path(settings, item.get("path")),
+            who.token,
+            images.PREVIEW_SIZE,
+            slots=preview_slots,
+        )
 
     @app.get("/api/media/{media_id}/download")
     def download(request: Request, media_id: str) -> Response:
@@ -832,6 +877,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         who = require_write(request, viewer(request))
         return {"items": library.favourites(who.db, who.login or "")}
 
+    @app.get("/api/favourites/ids")
+    def favourite_ids(request: Request) -> dict[str, Any]:
+        who = require_write(request, viewer(request))
+        return {"ids": library.favourite_ids(who.db, who.login or "")}
+
     @app.put("/api/media/{media_id}/favourite", dependencies=[Depends(csrf)])
     def favourite(request: Request, media_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, bool]:
         who = require_write(request, viewer(request))
@@ -845,7 +895,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def correct_dates(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         """Correct when photos and videos were taken; the files stay as they are."""
         who = require_write(request, viewer(request))
-        changed, skipped = library.correct_dates(who.db, payload.get("ids"), payload)
+        try:
+            changed, skipped = library.correct_dates(who.db, payload.get("ids"), payload)
+        except GitDbError:
+            shared_albums.clear()
+            raise
+        if changed:
+            shared_albums.clear()
         if changed:
             only = changed[0] if len(changed) == 1 else {}
             record(
@@ -880,7 +936,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/trash/restore", dependencies=[Depends(csrf)])
     def restore(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, int]:
         who = require_write(request, viewer(request))
-        items = store.restore_media(settings, who.db, payload.get("ids"))
+        try:
+            items = store.restore_media(settings, who.db, payload.get("ids"))
+        except GitDbError:
+            shared_albums.clear()
+            raise
+        if items:
+            shared_albums.clear()
         record(
             request,
             who,
@@ -893,7 +955,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/trash/delete", dependencies=[Depends(csrf)])
     def purge(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, int]:
         who = require_write(request, viewer(request))
-        items = store.purge_media(settings, who.db, payload.get("ids"))
+        try:
+            items = store.purge_media(settings, who.db, payload.get("ids"))
+        except GitDbError:
+            shared_albums.clear()
+            raise
+        if items:
+            shared_albums.clear()
         record(
             request, who, "purge_media", media=items[0]["_id"] if len(items) == 1 else None, count=len(items)
         )
@@ -914,14 +982,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def share_album(request: Request, album_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         """Create an expiring link; its secret is only ever part of this response."""
         who = require_sharing(request)
-        share, secret = create_share(who.db, album_id, payload.get("days"), who.login or "")
+        try:
+            share, secret = create_share(who.db, album_id, payload.get("days"), who.login or "")
+        except GitDbError:
+            shared_albums.clear()
+            raise
+        shared_albums.clear()
         record(request, who, "create_share", album=share["album"], share=share["_id"])
         return {**public_share(share, {}), "link": f"#/shared/{share['_id']}/{secret}"}
 
     @app.delete("/api/shares/{share_id}", dependencies=[Depends(csrf)])
     def remove_share(request: Request, share_id: str) -> dict[str, bool]:
         who = require_sharing(request)
-        share = revoke_share(who.db, share_id)
+        try:
+            share = revoke_share(who.db, share_id)
+        except GitDbError:
+            shared_albums.clear()
+            raise
+        shared_albums.clear()
         record(request, who, "revoke_share", album=share.get("album"), share=share["_id"])
         return {"ok": True}
 
@@ -965,13 +1043,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/shared/{share_id}/media/{media_id}/thumb")
     def shared_thumb(request: Request, share_id: str, media_id: str) -> Response:
-        _, item = shared_item(request, share_id, media_id)
+        shared, item = shared_item(request, share_id, media_id)
         path = store.safe_media_path(settings, item.get("thumb"))
         return rendered(
             path,
             settings.share_token,
             images.THUMB_SIZE,
             slots=shared_photo_slots,
+            ref=shared.revision,
         )
 
     @app.get("/api/shared/{share_id}/media/{media_id}/view")
@@ -983,13 +1062,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 request, None, "view_shared_media", album=shared.album["_id"], media=media_id, share=share_id
             )
         if item.get("kind") == "video":
-            return clean_video(request, item)
+            return clean_video(request, shared, item)
         path = store.safe_media_path(settings, item.get("path"))
         return rendered(
             path,
             settings.share_token,
             images.PREVIEW_SIZE,
             slots=shared_photo_slots,
+            ref=shared.revision,
         )
 
     # -------------------------------------------------------------- audit

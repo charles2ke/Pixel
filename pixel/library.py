@@ -207,7 +207,8 @@ def correct_dates(db: GitDb, ids: Any, changes: dict[str, Any]) -> tuple[list[di
 
 
 # ------------------------------------------------------------- favourites
-def _favourite_ids(db: GitDb, login: str) -> list[str]:
+def favourite_ids(db: GitDb, login: str) -> list[str]:
+    """Return the IDs marked as favourites by ``login`` without scanning the library."""
     document = db.collection(FAVOURITES).get(check_id(login.lower(), "user"), fresh=True)
     ids = document.get("media") if document else None
     return [str(value) for value in ids] if isinstance(ids, list) else []
@@ -215,7 +216,7 @@ def _favourite_ids(db: GitDb, login: str) -> list[str]:
 
 def favourites(db: GitDb, login: str) -> list[dict[str, Any]]:
     """Return what ``login`` marked as favourite, newest first."""
-    marked = set(_favourite_ids(db, login))
+    marked = set(favourite_ids(db, login))
     return (
         [_public(item, title) for item, title in _library(db) if item.get("_id") in marked] if marked else []
     )
@@ -225,7 +226,7 @@ def set_favourite(db: GitDb, login: str, media_id: str, marked: bool) -> dict[st
     """Mark or unmark a photo or video as a favourite of ``login``."""
     with WRITE_LOCK:
         item = get_media(db, media_id)
-        ids = _favourite_ids(db, login)
+        ids = favourite_ids(db, login)
         if marked != (item["_id"] in ids):
             ids = [*ids, item["_id"]] if marked else [value for value in ids if value != item["_id"]]
             batch = db.batch(f"pixel: {'mark' if marked else 'unmark'} a favourite of {login}")

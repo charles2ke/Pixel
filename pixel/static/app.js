@@ -7,6 +7,7 @@
 const $ = (selector) => document.querySelector(selector);
 const state = {
   session: null,
+  sessionGeneration: 0,
   albums: [],
   album: null,
   items: [],
@@ -228,14 +229,19 @@ function sessionIdentity(session) {
 }
 
 async function loadSession(visit = false) {
-  const previous = state.session;
   const session = await api(`/api/session${visit ? "?visit=1" : ""}`);
-  if (previous && sessionIdentity(previous) !== sessionIdentity(session)) {
-    clearUploadState();
+  const previous = state.session;
+  const identityChanged = sessionIdentity(previous) !== sessionIdentity(session);
+  const favouritesChanged = identityChanged || previous?.access?.can_write !== session.access?.can_write;
+  if (favouritesChanged) {
+    state.sessionGeneration += 1;
     state.favourites = null;
   }
+  if (previous && identityChanged) clearUploadState();
   state.session = session;
   renderChrome();
+  const current = state.items[state.index];
+  if (favouritesChanged && current && !$("#lightbox").hidden) renderFavourite(current);
 }
 
 function renderChrome() {
@@ -2064,7 +2070,9 @@ async function showTimeline() {
       if (!months.has(month)) {
         const grid = el("div", { class: "media-grid" });
         months.set(month, grid);
-        groups.append(el("section", { class: "memories", "data-month": month }, el("h2", { text: formatDay(`${month}-01`, { month: "long", year: "numeric" }) }), grid));
+        const section = el("section", { class: "memories", "data-month": month }, el("h2", { text: formatDay(`${month}-01`, { month: "long", year: "numeric" }) }), grid);
+        const before = [...groups.children].find((existing) => existing.dataset.month < month);
+        groups.insertBefore(section, before || null);
       }
       months.get(month).append(memoryTile(item));
     }
@@ -2144,10 +2152,36 @@ async function showSearch(query) {
 }
 
 // -------------------------------------------------------------- favourites
-async function loadFavourites() {
-  const { items } = await api("/api/favourites");
-  state.favourites = new Set(items.map((item) => item.id));
-  return items;
+async function loadFavourites(idsOnly = false) {
+  const endpoint = idsOnly ? "/api/favourites/ids" : "/api/favourites";
+  while (true) {
+    const identity = sessionIdentity(state.session);
+    const generation = state.sessionGeneration;
+    let response;
+    try {
+      response = await api(endpoint);
+    } catch (error) {
+      const currentIdentity = sessionIdentity(state.session);
+      if (generation !== state.sessionGeneration || identity !== currentIdentity) {
+        if (currentIdentity && access().can_write) continue;
+        state.favourites = null;
+        return [];
+      }
+      throw error;
+    }
+    const currentIdentity = sessionIdentity(state.session);
+    if (generation !== state.sessionGeneration || identity !== currentIdentity) {
+      if (currentIdentity && access().can_write) continue;
+      state.favourites = null;
+      return [];
+    }
+    if (idsOnly) {
+      state.favourites = new Set(response.ids);
+      return response.ids;
+    }
+    state.favourites = new Set(response.items.map((item) => item.id));
+    return response.items;
+  }
 }
 
 async function showFavourites() {
@@ -2174,7 +2208,7 @@ function renderFavourite(item) {
   button.disabled = !state.favourites;
   if (state.favourites || renderFavourite.loading) return;
   renderFavourite.loading = true;
-  loadFavourites()
+  loadFavourites(true)
     .catch(() => null) // the heart then stays switched off until the next photo
     .finally(() => {
       renderFavourite.loading = false;
@@ -2189,14 +2223,27 @@ async function toggleFavourite() {
   if (!item || !state.favourites || button.disabled) return;
   const favourites = state.favourites;
   const favourite = !favourites.has(item.id);
+  const identity = sessionIdentity(state.session);
+  const generation = state.sessionGeneration;
+  const stillCurrent = () =>
+    generation === state.sessionGeneration &&
+    identity === sessionIdentity(state.session) &&
+    state.favourites === favourites;
+  const refreshCurrent = () => {
+    if (sessionIdentity(state.session) && access().can_write) loadFavourites(true).catch(() => null);
+  };
   button.disabled = true;
   try {
     await api(`/api/media/${encodeURIComponent(item.id)}/favourite`, { method: "PUT", json: { favourite } });
-    if (favourite) favourites.add(item.id);
-    else favourites.delete(item.id);
-    toast(favourite ? "Added to your favourites" : "Removed from your favourites");
+    if (!stillCurrent()) refreshCurrent();
+    else {
+      if (favourite) favourites.add(item.id);
+      else favourites.delete(item.id);
+      toast(favourite ? "Added to your favourites" : "Removed from your favourites");
+    }
   } catch (error) {
-    toast(error.message, "error");
+    if (stillCurrent()) toast(error.message, "error");
+    else refreshCurrent();
   }
   const current = state.items[state.index];
   if (current) renderFavourite(current);

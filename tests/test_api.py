@@ -6,6 +6,7 @@ import struct
 import threading
 import time
 import zipfile
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -14,8 +15,10 @@ from random import Random
 import pytest
 import requests
 from fastapi.testclient import TestClient
+from gitdb import GitDb
 from PIL import Image
 
+import pixel.app
 from pixel import archive as archive_names
 from pixel import metadata, store
 from pixel.app import GitDbError, create_app, strip_referrer
@@ -28,6 +31,7 @@ from tests.conftest import (
     DATA_REPO,
     FRIEND,
     OWNER,
+    SHARE,
     STRANGER,
     jpeg,
     make_client,
@@ -85,6 +89,76 @@ def test_private_repository_hides_everything_from_anonymous_visitors(client: Tes
     assert session["signed_in"] is False
     assert session["access"]["can_view"] is False
     assert client.get("/api/albums").status_code == 401
+
+
+def test_rejected_unknown_mutation_does_not_clear_shared_albums(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pixel.shares import SharedAlbums
+
+    cleared = False
+
+    def clear(_: SharedAlbums) -> None:
+        nonlocal cleared
+        cleared = True
+
+    monkeypatch.setattr(SharedAlbums, "clear", clear)
+    assert client.post("/api/does-not-exist").status_code == 404
+    assert cleared is False
+
+
+def test_partial_mutation_failure_clears_shared_albums(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sign_in(client, OWNER)
+
+    cleared = False
+
+    def clear(_: object) -> None:
+        nonlocal cleared
+        cleared = True
+
+    def partial(*_: object, **__: object) -> dict[str, object]:
+        raise GitDbError("commit succeeded but the response failed")
+
+    monkeypatch.setattr("pixel.shares.SharedAlbums.clear", clear)
+    monkeypatch.setattr(store, "delete_media", partial)
+    assert client.delete("/api/media/does-not-exist").status_code == 502
+    assert cleared is True
+
+
+def test_favourite_ids_response_is_ids_only(client: TestClient) -> None:
+    sign_in(client, OWNER)
+    assert client.get("/api/favourites/ids").json() == {"ids": []}
+
+
+def test_preview_download_and_render_is_bounded(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    sign_in(client, OWNER)
+    album = create_album(client)
+    item = upload(client, album, "phone.heic", b"\x00\x00\x00\x18ftypheic....").json()
+
+    active = 0
+    maximum = 0
+
+    class Raw:
+        status = 200
+        headers: dict[str, str] = {}
+
+        def iter_bytes(self) -> Iterator[bytes]:
+            nonlocal active, maximum
+            active += 1
+            maximum = max(maximum, active)
+            time.sleep(0.02)
+            yield b"heic"
+            active -= 1
+
+    monkeypatch.setattr("pixel.app.open_raw", lambda *_args, **_kwargs: Raw())
+    monkeypatch.setattr("pixel.app.images.render", lambda *_args, **_kwargs: jpeg())
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        responses = list(pool.map(lambda _: client.get(f"/api/media/{item['id']}/preview"), range(5)))
+    assert all(response.status_code == 200 for response in responses)
+    assert maximum == 2
 
 
 def test_public_repository_is_readable_but_not_writable_anonymously(
@@ -395,6 +469,62 @@ def test_video_supports_range_requests_for_playback(client: TestClient) -> None:
     assert partial.headers["content-type"] == "video/mp4"
     assert partial.headers["accept-ranges"] == "bytes"
     assert client.get(f"/api/media/{item['id']}/thumb").status_code == 404
+
+
+def test_revoking_share_invalidates_open_guest(settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    with make_client(replace(settings, share_token=SHARE)) as client:
+        sign_in(client, OWNER)
+        album = create_album(client)
+        item = upload(client, album, "photo.jpg", jpeg(), jpeg()).json()
+        share = client.post(f"/api/albums/{album}/shares", json={"days": 1}).json()
+        link = share["link"]
+        _, share_id, secret = link.lstrip("#/").split("/")
+        assert client.post(f"/api/shared/{share_id}/open", json={"secret": secret}).status_code == 200
+        refs = []
+        original_open_raw = pixel.app.open_raw
+
+        def capture_ref(*args, **kwargs):
+            refs.append(args[2])
+            return original_open_raw(*args, **kwargs)
+
+        monkeypatch.setattr(pixel.app, "open_raw", capture_ref)
+        assert client.get(f"/api/shared/{share_id}/media/{item['id']}/thumb").status_code == 200
+        assert client.get(f"/api/shared/{share_id}/media/{item['id']}/view").status_code == 200
+        assert len(refs) == 2 and refs[0] == refs[1] and refs[0] != settings.branch
+        assert client.delete(f"/api/shares/{share_id}").status_code == 200
+        assert client.get(f"/api/shared/{share_id}/media/{item['id']}/thumb").status_code == 404
+
+
+def test_shared_video_ranges_reuse_cached_immutable_revision(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_library import place_video
+
+    original_resolve = GitDb.resolve_ref
+    resolved = 0
+
+    def resolve(db: GitDb, *, refresh: bool = False) -> str:
+        nonlocal resolved
+        resolved += 1
+        return original_resolve(db, refresh=refresh)
+
+    monkeypatch.setattr(GitDb, "resolve_ref", resolve)
+    with make_client(replace(settings, share_token=SHARE)) as client:
+        sign_in(client, OWNER)
+        album = create_album(client)
+        video = place_video()
+        item = upload(client, album, "clip.mp4", video).json()
+        link = client.post(f"/api/albums/{album}/shares", json={"days": 1}).json()["link"]
+        _, share_id, secret = link.lstrip("#/").split("/")
+        assert client.post(f"/api/shared/{share_id}/open", json={"secret": secret}).status_code == 200
+        after_open = resolved
+        assert resolved >= 1
+        partial = client.get(
+            f"/api/shared/{share_id}/media/{item['id']}/view",
+            headers={"Range": "bytes=100-199"},
+        )
+        assert partial.status_code == 206
+        assert resolved == after_open
 
 
 def test_rejects_files_that_are_not_photos_or_videos(client: TestClient) -> None:
