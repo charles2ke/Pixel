@@ -176,8 +176,15 @@ def correct_dates(db: GitDb, ids: Any, changes: dict[str, Any]) -> tuple[list[di
         skipped = 0
         pending = False
         for item in items:
-            if change_id is not None and item.get("date_change") == change_id:
-                changed.append(item)
+            applied = dict(item.get("date_changes", {}))
+            previous = item.get("date_change")
+            if previous is not None and previous not in applied:
+                applied[previous] = "changed"
+            if change_id is not None and change_id in applied:
+                if applied[change_id] == "changed":
+                    changed.append(item)
+                elif applied[change_id] == "skipped":
+                    skipped += 1
                 continue
             document = dict(item)
             if reset:
@@ -190,6 +197,11 @@ def correct_dates(db: GitDb, ids: Any, changes: dict[str, Any]) -> tuple[list[di
                         moment = datetime.fromisoformat(str(item.get("taken_at")))
                     except ValueError:
                         skipped += 1
+                        if change_id is not None:
+                            document["date_changes"] = {**applied, change_id: "skipped"}
+                            document.pop("date_change", None)
+                            batch.put(MEDIA, item["_id"], document)
+                            pending = True
                         continue
                 utc_video = exact is None and zone is None and str(item.get("taken_at")).endswith("Z")
                 try:
@@ -207,11 +219,14 @@ def correct_dates(db: GitDb, ids: Any, changes: dict[str, Any]) -> tuple[list[di
                 document.setdefault("taken_original", item.get("taken_at"))
                 text = moment.replace(microsecond=0).isoformat()
                 document["taken_at"] = text.replace("+00:00", "Z") if utc_video else text
-            if document != item:
-                if change_id is not None:
-                    document["date_change"] = change_id
-                batch.put(MEDIA, item["_id"], document)
+            modified = document != item
+            if modified:
                 changed.append(document)
+            if change_id is not None:
+                document["date_changes"] = {**applied, change_id: "changed" if modified else "unchanged"}
+                document.pop("date_change", None)
+            if document != item:
+                batch.put(MEDIA, item["_id"], document)
                 pending = True
         if pending:
             batch.commit()

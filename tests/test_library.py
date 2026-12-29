@@ -230,7 +230,55 @@ def test_repeating_a_date_correction_does_not_shift_twice(owner: TestClient) -> 
 
     first = shift("a" * 32)
     assert shift("a" * 32) == first
-    assert shift("b" * 32) != first
+    second = shift("b" * 32)
+    assert datetime.fromisoformat(second) - datetime.fromisoformat(first) == timedelta(hours=1)
+    assert shift("a" * 32) == second
+    assert shift("b" * 32) == second
+
+
+def test_date_correction_keeps_legacy_operation_ids(github: Github, owner: TestClient) -> None:
+    state, _ = github
+    media = upload(owner, create_album(owner), "a.jpg", photo()).json()["id"]
+    path = f"data/media/{media}.json"
+    document = json.loads(state.files(DATA_REPO)[path])
+    document["date_change"] = "a" * 32
+    original = document["taken_at"]
+    db = store.open_db(owner.app.state.settings, OWNER)
+    commit_files(db, {path: json.dumps(document).encode()}, message="test: legacy correction")
+
+    def shift(change_id: str) -> str:
+        response = owner.post(
+            "/api/media/dates", json={"ids": [media], "shift_minutes": 60, "change_id": change_id}
+        )
+        assert response.status_code == 200, response.text
+        return response.json()["items"][0]["taken_at"]
+
+    second = shift("b" * 32)
+    assert datetime.fromisoformat(second) - datetime.fromisoformat(original) == timedelta(hours=1)
+    assert shift("a" * 32) == second
+
+
+@pytest.mark.parametrize("dated", [False, True])
+def test_retrying_an_initially_unchanged_correction_preserves_later_changes(
+    owner: TestClient, dated: bool
+) -> None:
+    media = upload(owner, create_album(owner), "a.jpg", photo() if dated else jpeg()).json()["id"]
+    first = {"reset": True} if dated else {"shift_minutes": 60}
+    request = {"ids": [media], "change_id": "a" * 32, **first}
+    response = owner.post("/api/media/dates", json=request)
+    assert response.status_code == 200
+    assert response.json()["items"] == []
+    assert response.json()["skipped"] == (0 if dated else 1)
+    second = owner.post(
+        "/api/media/dates",
+        json={"ids": [media], "change_id": "b" * 32, "taken_at": "2025-01-01T12:00"},
+    )
+    assert second.status_code == 200
+    expected = second.json()["items"][0]["taken_at"]
+    retry = owner.post("/api/media/dates", json=request)
+    assert retry.status_code == 200
+    assert retry.json() == response.json()
+    assert owner.get("/api/timeline").json()["items"][0]["taken_at"] == expected
 
 
 @pytest.mark.parametrize(
@@ -920,6 +968,28 @@ def test_shared_videos_reject_unvalidated_containers(
         url = f"/api/shared/{share['id']}/media/{media}/view"
         assert owner.get(url).status_code == 415
         assert owner.get(url, headers={"Range": "bytes=0-9"}).status_code == 415
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("kind", [b"avc1", b"mp4a"])
+def test_shared_videos_reject_es_descriptors(owner: TestClient, nested: bool, kind: bytes) -> None:
+    private = b"private-camera/+48.8584+002.2945.mp4"
+    descriptor = b"\x00\x01\x40" + bytes([len(private)]) + private
+    esds = box(b"esds", bytes(4) + b"\x03" + bytes([len(descriptor)]) + descriptor)
+    entry = box(kind, bytes(78 if kind == b"avc1" else 28) + (box(b"wave", esds) if nested else esds))
+    description = box(b"stsd", bytes(4) + struct.pack(">I", 1) + entry)
+    data = place_video(b"vide" if kind == b"avc1" else b"soun", box(b"minf", box(b"stbl", description)))
+    assert metadata.location_free_patches(data, "video/mp4") is None
+
+    album = create_album(owner)
+    media = upload(owner, album, "descriptor.mp4", data).json()["id"]
+    share = owner.post(f"/api/albums/{album}/shares", json={"days": 1}).json()
+    assert open_link(owner, share["link"]).status_code == 200
+    url = f"/api/shared/{share['id']}/media/{media}/view"
+    for headers in ({}, {"Range": "bytes=0-9"}):
+        response = owner.get(url, headers=headers)
+        assert response.status_code == 415
+        assert private not in response.content
 
 
 def test_video_cleaning_blanks_metadata_nested_in_moof_traf() -> None:

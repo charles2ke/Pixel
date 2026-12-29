@@ -84,6 +84,8 @@ token, because the people opening a link have none of their own.
   be checked, is not sent at all.
   Share links currently reject videos containing `mvex`, `mfra`, `edts`,
   `tref` or `tapt` containers until their children can be validated.
+  Videos with `esds` descriptors (including those inside `wave`) are also
+  refused until optional descriptor metadata can be safely removed.
   QuickTime MOV files using `mhlr` handler classes or self-contained `alis`
   references are also refused (HTTP 415); these layouts are not yet supported
   by the share-link sanitizer. This restriction does not change repository
