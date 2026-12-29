@@ -6,10 +6,13 @@ import io
 import json
 import struct
 import threading
+import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -427,9 +430,15 @@ def test_a_share_link_opens_one_album_read_only(github: Github, full: Settings, 
 
 
 def test_a_share_link_stops_at_revocation_and_expiry(
-    full: Settings, owner: TestClient, monkeypatch: pytest.MonkeyPatch
+    github: Github, full: Settings, owner: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from pixel import shares
+
+    state, _ = github
+
+    def data_reads() -> int:
+        prefix = f"/repos/{DATA_REPO}/"
+        return sum(method == "GET" and path.startswith(prefix) for method, path in state.requests)
 
     album = create_album(owner)
     media = upload(owner, album, "a.jpg", jpeg(), jpeg()).json()["id"]
@@ -439,8 +448,12 @@ def test_a_share_link_stops_at_revocation_and_expiry(
         assert owner.get(f"/api/shared/{share['id']}/media/{media}/thumb").status_code == 200
 
     assert owner.delete(f"/api/shares/{first['id']}").status_code == 200
+    before_revoked_read = data_reads()
     assert owner.get(f"/api/shared/{first['id']}/media/{media}/thumb").status_code == 404
+    after_revoked_read = data_reads()
+    assert after_revoked_read > before_revoked_read
     assert open_link(owner, first["link"]).status_code == 404
+    assert data_reads() == after_revoked_read
     assert owner.get(f"/api/shared/{second['id']}/media/{media}/thumb").status_code == 200
     states = {share["id"]: share["active"] for share in owner.get("/api/shares").json()["shares"]}
     assert states == {first["id"]: False, second["id"]: True}
@@ -451,8 +464,99 @@ def test_a_share_link_stops_at_revocation_and_expiry(
             return datetime.now(tz) + timedelta(days=1, seconds=1)
 
     monkeypatch.setattr(shares, "datetime", Later)
+    before_expired_read = data_reads()
     assert owner.get(f"/api/shared/{second['id']}/media/{media}/thumb").status_code == 404
+    after_expired_read = data_reads()
+    assert after_expired_read > before_expired_read
     assert open_link(owner, second["link"]).status_code == 404
+    assert data_reads() == after_expired_read
+
+
+def test_inactive_share_reads_are_cached_with_a_fixed_limit(
+    full: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pixel import shares
+
+    reads: list[str] = []
+
+    def missing(_: object, share_id: str) -> shares.SharedAlbum:
+        reads.append(share_id)
+        raise shares._unavailable()
+
+    monkeypatch.setattr(shares.SharedAlbums, "_read", staticmethod(missing))
+    albums = shares.SharedAlbums(full)
+    share_ids = [uuid4().hex for _ in range(shares.MAX_CACHED + 1)]
+
+    for _ in range(2):
+        with pytest.raises(store.StoreError):
+            albums._load(share_ids[0])
+    assert reads == [share_ids[0]]
+
+    for _ in range(2):
+        with pytest.raises(store.StoreError):
+            albums._load("invalid/id")
+    assert reads.count("invalid/id") == 2
+    assert "invalid/id" not in albums._cache
+
+    for share_id in share_ids[1:]:
+        with pytest.raises(store.StoreError):
+            albums._load(share_id)
+    assert len(albums._cache) == shares.MAX_CACHED
+
+    with pytest.raises(store.StoreError):
+        albums._load(share_ids[0])
+    assert reads.count(share_ids[0]) == 2
+
+
+def test_inactive_share_cache_refreshes_by_ttl_and_clear(
+    github: Github, full: Settings, owner: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pixel import shares
+
+    state, _ = github
+
+    def data_reads() -> int:
+        prefix = f"/repos/{DATA_REPO}/"
+        return sum(method == "GET" and path.startswith(prefix) for method, path in state.requests)
+
+    album = create_album(owner)
+    created = owner.post(f"/api/albums/{album}/shares", json={"days": 1}).json()
+    share_id = created["id"]
+    secret = created["link"].rsplit("/", 1)[1]
+    cached = shares.SharedAlbums(full)
+
+    assert cached.open(share_id, secret)
+    first_read = data_reads()
+    assert cached.open(share_id, secret)
+    assert data_reads() == first_read
+
+    with monkeypatch.context() as patch:
+        clock = [time.monotonic()]
+        patch.setattr(shares, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+        clock[0] += shares.CACHE_SECONDS + 1
+        assert cached.open(share_id, secret)
+        assert data_reads() > first_read
+
+        before_clear = data_reads()
+        cached.clear()
+        assert cached.open(share_id, secret)
+        assert data_reads() > before_clear
+
+        assert owner.delete(f"/api/shares/{share_id}").status_code == 200
+        cached.clear()
+        before_revoke_read = data_reads()
+        with pytest.raises(store.StoreError):
+            cached.open(share_id, secret)
+        after_revoke_read = data_reads()
+        assert after_revoke_read > before_revoke_read
+        with pytest.raises(store.StoreError):
+            cached.open(share_id, secret)
+        assert data_reads() == after_revoke_read
+
+        clock[0] += shares.CACHE_SECONDS + 1
+        with pytest.raises(store.StoreError):
+            cached.open(share_id, secret)
+        assert data_reads() > after_revoke_read
 
 
 def test_share_links_show_given_titles_but_not_file_names(owner: TestClient) -> None:
@@ -745,6 +849,36 @@ def test_video_cleaning_blanks_metadata_nested_in_mdia() -> None:
     clean = b"".join(metadata.patched((data,), 0, patches))
     assert private not in clean
     assert b"vmhd" in clean and b"stsd" in clean
+
+
+def test_video_cleaning_blanks_handler_name_and_rejects_bad_headers() -> None:
+    private = b"private-filename-and-gps"
+    fixed_header = bytes(8) + b"vide" + bytes(12)
+
+    def video_with_handler(payload: bytes) -> bytes:
+        track = box(b"trak", box(b"mdia", box(b"hdlr", payload)))
+        return box(b"ftyp", b"mp42" + bytes(4)) + box(b"moov", track) + box(b"mdat", bytes(range(20)))
+
+    data = video_with_handler(fixed_header + private)
+    patches = metadata.location_free_patches(data, "video/mp4")
+    assert patches is not None
+    clean = b"".join(metadata.patched((data,), 0, patches))
+    assert len(clean) == len(data)
+    assert private not in clean and b"vide" in clean
+    assert clean.endswith(bytes(range(20)))
+    start = data.index(private) + 3
+    fragment = b"".join(metadata.patched((data[start : start + 10],), start, patches))
+    assert fragment == clean[start : start + 10]
+
+    bad_headers = (
+        fixed_header[:23],
+        b"\x01" + fixed_header[1:],
+        b"\x00\x00\x00\x01" + fixed_header[4:],
+        fixed_header[:4] + b"gps!" + fixed_header[8:],
+        fixed_header[:12] + b"private-data",
+    )
+    for bad_header in bad_headers:
+        assert metadata.location_free_patches(video_with_handler(bad_header), "video/mp4") is None
 
 
 def test_video_cleaning_blanks_metadata_nested_in_moof_traf() -> None:

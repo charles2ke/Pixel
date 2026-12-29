@@ -34,7 +34,7 @@ from .store import (
 )
 
 MAX_DAYS = 365
-#: How long an opened album is served from memory. Changes made through Pixel
+#: How long a share lookup is served from memory. Changes made through Pixel
 #: drop it at once, so this only delays changes made directly on GitHub.
 CACHE_SECONDS = 30
 MAX_CACHED = 64
@@ -157,7 +157,7 @@ class SharedAlbums:
         self.db = open_db(settings, settings.share_token) if settings.share_token else None
         self._key = secrets.token_bytes(32)
         self._lock = threading.Lock()
-        self._cache: dict[str, tuple[float, SharedAlbum]] = {}
+        self._cache: dict[str, tuple[float, SharedAlbum | None]] = {}
         self._generation = 0
         #: Lets one request read an album while the others (its thumbnails) wait for it.
         self._reading = threading.Lock()
@@ -188,23 +188,55 @@ class SharedAlbums:
     def _load(self, share_id: str) -> SharedAlbum:
         if self.db is None:
             raise _unavailable()
-        shared = self._cached(share_id)
-        if shared is None:
+        found, shared = self._cached(share_id)
+        if found and shared is None:
+            raise _unavailable()
+        if not found:
             with self._reading:
-                shared = self._cached(share_id) or self._read_and_cache(self.db, share_id)
+                found, shared = self._cached(share_id)
+                if found and shared is None:
+                    raise _unavailable()
+                if not found:
+                    shared = self._read_and_cache(self.db, share_id)
+        assert shared is not None
         if not _active(shared.share):
+            with self._lock:
+                cached = self._cache.get(share_id)
+                if cached and cached[1] is shared:
+                    self._cache.pop(share_id, None)
             raise _unavailable()
         return shared
 
-    def _cached(self, share_id: str) -> SharedAlbum | None:
+    def _cached(self, share_id: str) -> tuple[bool, SharedAlbum | None]:
         with self._lock:
             cached = self._cache.get(share_id)
-        return cached[1] if cached and cached[0] > time.monotonic() else None
+            if cached is None:
+                return False, None
+            if cached[0] <= time.monotonic() or (cached[1] is not None and not _active(cached[1].share)):
+                self._cache.pop(share_id, None)
+                return False, None
+            return True, cached[1]
 
     def _read_and_cache(self, db: GitDb, share_id: str) -> SharedAlbum:
         with self._lock:
             generation = self._generation
-        shared = self._read(db, share_id)
+        try:
+            shared = self._read(db, share_id)
+        except StoreError as exc:
+            if exc.status != 404:
+                raise
+            try:
+                check_id(share_id, "share")
+            except StoreError:
+                pass
+            else:
+                with self._lock:
+                    if generation == self._generation:
+                        self._cache.pop(share_id, None)
+                        while len(self._cache) >= MAX_CACHED:
+                            del self._cache[next(iter(self._cache))]
+                        self._cache[share_id] = (time.monotonic() + CACHE_SECONDS, None)
+            raise
         with self._lock:
             if generation == self._generation:  # nothing changed while reading
                 self._cache.pop(share_id, None)

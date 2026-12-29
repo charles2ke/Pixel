@@ -366,6 +366,8 @@ def test_favourites_trash_and_storage(stack: tuple[FakeGitHub, str], browser: Br
     expect(page.locator("#toast")).to_have_text("Moved 3 photos and videos to the trash")
     assert "restore from the trash for 30 days" in prompts[0]
 
+    page.goto("/#/favourites")
+    expect(page.locator(".tile")).to_have_count(0)
     page.goto("/#/trash")
     rows = page.locator(".row")
     expect(rows).to_have_count(3)
@@ -379,6 +381,10 @@ def test_favourites_trash_and_storage(stack: tuple[FakeGitHub, str], browser: Br
     expect(page.locator("#toast")).to_have_text("Permanently deleted 1 photo or video")
     expect(rows).to_have_count(1)
     assert open_album(page, album, 1) == [ids[0]]
+    page.locator(".tile").first.click()
+    heart = page.locator("#lightbox-favourite")
+    expect(heart).to_have_attribute("aria-pressed", "true")
+    page.keyboard.press("Escape")
 
     page.goto("/#/storage")
     expect(page.locator("#storage-level")).to_contain_text("GitHub recommends")

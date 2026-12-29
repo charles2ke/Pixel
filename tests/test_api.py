@@ -1143,6 +1143,25 @@ def test_damaged_metadata_gives_no_date_instead_of_an_error() -> None:
 
 
 # ------------------------------------------------------------------ audit
+def test_album_deletion_audit_distinguishes_empty_and_trashed_media(client: TestClient) -> None:
+    sign_in(client, OWNER)
+    empty = create_album(client, "Empty")
+    filled = create_album(client, "Filled")
+    assert upload(client, filled, "photo.jpg", jpeg()).status_code == 201
+
+    assert client.delete(f"/api/albums/{empty}").json()["deleted"] == 0
+    assert client.delete(f"/api/albums/{filled}?with_media=true").json()["deleted"] == 1
+    events = client.get("/api/audit").json()["events"]
+    empty_event = next(
+        event for event in events if event.get("album") == empty and event["event"] == "delete_album"
+    )
+    filled_event = next(
+        event for event in events if event.get("album") == filled and event["event"] == "trash_album"
+    )
+    assert empty_event["count"] == 0
+    assert filled_event["count"] == 1
+
+
 def test_visitors_are_audited_to_the_audit_repository(
     github: tuple[FakeGitHub, str], settings: Settings
 ) -> None:

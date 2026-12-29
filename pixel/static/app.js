@@ -2179,7 +2179,7 @@ async function loadFavourites(idsOnly = false) {
       state.favourites = new Set(response.ids);
       return response.ids;
     }
-    state.favourites = new Set(response.items.map((item) => item.id));
+    // The full list omits trashed favourites, so it must not replace the ID cache.
     return response.items;
   }
 }
@@ -2628,9 +2628,11 @@ async function showStorage() {
 
 // ------------------------------------------------------------- share links
 let sharing = null; // the album the share dialog is about
+let shareDialogGeneration = 0;
 
 function openShareDialog(album) {
   sharing = album;
+  shareDialogGeneration += 1;
   $("#share-form").reset();
   $("#share-days").value = "7";
   $("#share-summary").textContent = `Anyone with the link can look at “${album.title}” without a GitHub account, until the link expires or you revoke it.`;
@@ -2646,10 +2648,17 @@ async function submitShare(event) {
   event.preventDefault();
   const submit = $("#share-submit");
   if (!sharing || submit.hidden) return;
+  const album = sharing;
+  const generation = shareDialogGeneration;
+  const isCurrentDialog = () =>
+    generation === shareDialogGeneration &&
+    sharing === album &&
+    $("#share-dialog").open;
   submit.disabled = true;
   $("#share-error").hidden = true;
   try {
-    const share = await api(`/api/albums/${encodeURIComponent(sharing.id)}/shares`, { method: "POST", json: { days: Number($("#share-days").value) } });
+    const share = await api(`/api/albums/${encodeURIComponent(album.id)}/shares`, { method: "POST", json: { days: Number($("#share-days").value) } });
+    if (!isCurrentDialog()) return;
     $("#share-link").value = new URL(share.link, location.href).href;
     $("#share-expiry").textContent = `Works until ${formatDate(share.expires_at)}. Copy it now: Pixel does not keep the link, so it cannot show it again.`;
     $("#share-new").hidden = true;
@@ -2657,6 +2666,7 @@ async function submitShare(event) {
     submit.hidden = true;
     $("#share-link").select();
   } catch (error) {
+    if (!isCurrentDialog()) return;
     const node = $("#share-error");
     node.textContent = error.message;
     node.hidden = false;

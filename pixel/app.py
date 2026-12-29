@@ -661,7 +661,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 settings, who.db, album_id, with_media=with_media, actor=who.login or ""
             )
         )
-        record(request, who, "trash_album", album=album_id, count=deleted)
+        record(request, who, "trash_album" if deleted else "delete_album", album=album_id, count=deleted)
         return {"ok": True, "deleted": deleted}
 
     @app.get("/api/albums/{album_id}/download")
