@@ -86,6 +86,8 @@ token, because the people opening a link have none of their own.
   `tref` or `tapt` containers until their children can be validated.
   Videos with `esds` descriptors (including those inside `wave`) are also
   refused until optional descriptor metadata can be safely removed.
+  The same restriction applies to `iods` descriptors and `schm` scheme boxes,
+  including `schm` inside `sinf`, because they may carry private URLs.
   QuickTime MOV files using `mhlr` handler classes or self-contained `alis`
   references are also refused (HTTP 415); these layouts are not yet supported
   by the share-link sanitizer. This restriction does not change repository

@@ -992,6 +992,44 @@ def test_shared_videos_reject_es_descriptors(owner: TestClient, nested: bool, ki
         assert private not in response.content
 
 
+@pytest.mark.parametrize("layout", ["iods", "schm", "sinf/schm"])
+@pytest.mark.parametrize("contents", ["empty", "no-url", "private-url"])
+def test_shared_videos_reject_unvalidated_url_boxes(owner: TestClient, layout: str, contents: str) -> None:
+    private = b"https://private.example/camera/+48.8584+002.2945.mp4"
+    if layout == "iods":
+        descriptor = b"\x00\x5f" + bytes([len(private)]) + private
+        payload = bytes(4) + b"\x10" + bytes([len(descriptor)]) + descriptor
+        if contents == "no-url":
+            payload = bytes(4) + b"\x10\x07\x00\x4f" + b"\xff" * 5
+    else:
+        payload = b"\x00\x00\x00\x01cenc\x00\x01\x00\x00" + private + b"\x00"
+        if contents == "no-url":
+            payload = bytes(4) + b"cenc\x00\x01\x00\x00"
+    if contents == "empty":
+        payload = b""
+
+    url_box = box(b"iods" if layout == "iods" else b"schm", payload)
+    if layout == "iods":
+        track = box(b"trak", box(b"mdia", box(b"hdlr", bytes(8) + b"vide" + bytes(13))))
+        data = box(b"ftyp", b"mp42" + bytes(4)) + box(b"moov", track + url_box) + box(b"mdat", bytes(20))
+    else:
+        entry = box(b"avc1", bytes(78) + (box(b"sinf", url_box) if layout == "sinf/schm" else url_box))
+        description = box(b"stsd", bytes(4) + struct.pack(">I", 1) + entry)
+        data = place_video(media=box(b"minf", box(b"stbl", description)))
+    assert metadata.location_free_patches(data, "video/mp4") is None
+
+    album = create_album(owner)
+    media = upload(owner, album, "url-box.mp4", data).json()["id"]
+    share = owner.post(f"/api/albums/{album}/shares", json={"days": 1}).json()
+    assert open_link(owner, share["link"]).status_code == 200
+    url = f"/api/shared/{share['id']}/media/{media}/view"
+    start = data.index(private) if contents == "private-url" else 0
+    for headers in ({}, {"Range": f"bytes={start}-{start + 9}"}):
+        response = owner.get(url, headers=headers)
+        assert response.status_code == 415
+        assert private not in response.content
+
+
 def test_video_cleaning_blanks_metadata_nested_in_moof_traf() -> None:
     private = b"fragment-metadata-location" * 1024
     fragment = box(
