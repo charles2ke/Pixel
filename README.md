@@ -1,5 +1,7 @@
 # pixel
 
+[![Sponsor](https://img.shields.io/badge/Sponsor-charles2ke-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/charles2ke)
+
 A personal photo and video album whose storage **is a GitHub
 repository**, managed through [GitDb](https://github.com/charles2ke/GitDb).
 
