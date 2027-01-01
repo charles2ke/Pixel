@@ -164,6 +164,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     shared_photo_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pixel-shared-photo")
     share_snapshot_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pixel-share-snapshot")
     preview_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pixel-preview")
+    upload_render_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pixel-upload-render")
+    upload_pool = ThreadPoolExecutor(max_workers=40, thread_name_prefix="pixel-upload")
+    upload_render_slots = asyncio.Semaphore(2)
+    upload_slots = asyncio.Semaphore(40)
     last_purge = [float("-inf")]
     audit_log = AuditLog(settings)
     anonymous_db = store.open_db(settings, None)
@@ -697,7 +701,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # -------------------------------------------------------------- media
     @app.post("/api/albums/{album_id}/media", dependencies=[Depends(csrf)], status_code=201)
-    def upload(
+    async def upload(
         request: Request,
         response: Response,
         album_id: str,
@@ -705,29 +709,75 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         thumb: UploadFile | None = File(None),
     ) -> dict[str, Any]:
         """Add a photo or video: 201 when stored, 200 when the album already holds its bytes."""
-        who = require_write(request, viewer(request))
-        data = read_limited(file, settings.max_upload_bytes)
-        if data is None:
-            raise HTTPException(413, "the file is too large")
-        thumb_data = read_limited(thumb, store.MAX_THUMB_BYTES) if thumb is not None else None
+        who = await run_in_threadpool(lambda: require_write(request, viewer(request)))
+
+        def prefix(upload: UploadFile, limit: int | None = None) -> bytes | None:
+            upload.file.seek(0, 2)
+            size = upload.file.tell()
+            upload.file.seek(0)
+            if limit is not None and size > limit:
+                return None
+            head = upload.file.read(32)
+            upload.file.seek(0)
+            return head
+
+        head = await run_in_threadpool(prefix, file)
+        thumb_head = await run_in_threadpool(prefix, thumb, store.MAX_THUMB_BYTES) if thumb else None
+        fallback = store.needs_fallback_thumbnail(head or b"", thumb_head)
+        render_acquired = False
+        upload_acquired = False
         try:
-            item, created = store.add_media(
-                who.db,
-                settings,
-                album_id,
-                filename=file.filename,
-                data=data,
-                thumb=thumb_data,
-                actor=who.login or "",
+            if fallback:
+                await upload_render_slots.acquire()
+                render_acquired = True
+            await upload_slots.acquire()
+            upload_acquired = True
+            data = await run_in_threadpool(read_limited, file, settings.max_upload_bytes)
+            if data is None:
+                raise HTTPException(413, "the file is too large")
+            thumb_data = (
+                await run_in_threadpool(read_limited, thumb, store.MAX_THUMB_BYTES)
+                if thumb is not None
+                else None
             )
-        except GitDbError:
-            shared_albums.clear()
-            raise
-        if created:
-            shared_albums.clear()
-        if created:
-            record(request, who, "upload", album=item["album"], media=item["_id"], size=item["size"])
-        else:
+
+            def add() -> tuple[dict[str, Any], bool]:
+                try:
+                    item, created = store.add_media(
+                        who.db,
+                        settings,
+                        album_id,
+                        filename=file.filename,
+                        data=data,
+                        thumb=thumb_data,
+                        actor=who.login or "",
+                    )
+                except GitDbError:
+                    shared_albums.clear()
+                    raise
+                if created:
+                    shared_albums.clear()
+                    record(request, who, "upload", album=item["album"], media=item["_id"], size=item["size"])
+                return item, created
+
+            loop = asyncio.get_running_loop()
+            future = (upload_render_pool if fallback else upload_pool).submit(add)
+            upload_acquired = False
+            render_acquired = False
+
+            def release(_: Any) -> None:
+                loop.call_soon_threadsafe(upload_slots.release)
+                if fallback:
+                    loop.call_soon_threadsafe(upload_render_slots.release)
+
+            future.add_done_callback(release)
+            item, created = await asyncio.wrap_future(future)
+        finally:
+            if upload_acquired:
+                upload_slots.release()
+            if render_acquired:
+                upload_render_slots.release()
+        if not created:
             response.status_code = 200
         return {**store.public_media(item), "duplicate": not created}
 

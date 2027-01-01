@@ -565,6 +565,12 @@ def _find_copy(db: GitDb, folder: str, album_id: str, sha: str) -> dict[str, Any
     return None
 
 
+def needs_fallback_thumbnail(data: bytes, thumb: bytes | None) -> bool:
+    return sniff(data) in PREVIEW_TYPES and (
+        thumb is None or len(thumb) > MAX_THUMB_BYTES or sniff(thumb) not in THUMB_TYPES
+    )
+
+
 def add_media(
     db: GitDb,
     settings: Settings,
@@ -589,10 +595,11 @@ def add_media(
     if mime not in MEDIA_TYPES:
         raise StoreError("only photos and videos can be uploaded", 415)
     kind, extension = MEDIA_TYPES[mime]
+    fallback = needs_fallback_thumbnail(data, thumb)
     if thumb is not None:
         if len(thumb) > MAX_THUMB_BYTES or sniff(thumb) not in THUMB_TYPES:
             thumb = None
-    if thumb is None and mime in PREVIEW_TYPES:
+    if fallback:
         # The uploading browser could not read the photo, so it sent no thumbnail.
         thumb = images.render(data, images.THUMB_SIZE)
 

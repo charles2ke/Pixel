@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
+import httpx2
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
@@ -435,6 +436,181 @@ def test_heic_photos_get_a_preview_every_browser_can_show(owner: TestClient) -> 
         assert response.headers["content-type"] == "image/jpeg"
         assert Image.open(io.BytesIO(response.content)).size == (400, 200)
     assert owner.get(f"/api/media/{item['id']}/original").content == buffer.getvalue()
+
+
+def test_heic_upload_fallback_does_not_starve_shared_workers(
+    owner: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    album = create_album(owner)
+    buffer = io.BytesIO()
+    Image.new("RGB", (20, 20), "teal").save(buffer, "HEIF")
+    data = buffer.getvalue()
+    two_rendering = threading.Event()
+    queued = threading.Event()
+    release = threading.Event()
+    lock = threading.Lock()
+    running = 0
+    maximum = 0
+    submissions = 0
+    prefixes = 0
+    original_render = images.render
+    original_submit = ThreadPoolExecutor.submit
+    original_sniff = store.sniff
+
+    def blocked_render(data: bytes, size: int = images.PREVIEW_SIZE) -> bytes | None:
+        nonlocal running, maximum
+        with lock:
+            running += 1
+            maximum = max(maximum, running)
+            if running == 2:
+                two_rendering.set()
+        try:
+            if not release.wait(timeout=30):
+                raise RuntimeError("render wait timed out")
+            return original_render(data, size)
+        finally:
+            with lock:
+                running -= 1
+
+    def track_submit(executor, fn, *args, **kwargs):
+        nonlocal submissions
+        result = original_submit(executor, fn, *args, **kwargs)
+        if executor._thread_name_prefix == "pixel-upload-render":
+            with lock:
+                submissions += 1
+        return result
+
+    def track_sniff(data: bytes) -> str | None:
+        nonlocal prefixes
+        if len(data) == 32 and data == buffer.getvalue()[:32]:
+            with lock:
+                prefixes += 1
+                if prefixes == 42:
+                    queued.set()
+        return original_sniff(data)
+
+    monkeypatch.setattr(images, "render", blocked_render)
+    monkeypatch.setattr(store, "sniff", track_sniff)
+    monkeypatch.setattr(ThreadPoolExecutor, "submit", track_submit)
+
+    async def exercise() -> None:
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=owner.app),
+            base_url="http://testserver",
+            headers={"X-Pixel": "1"},
+            cookies=owner.cookies,
+        ) as client:
+            jobs = [
+                asyncio.create_task(
+                    client.post(
+                        f"/api/albums/{album}/media",
+                        files={"file": (f"phone-{i}.heic", data, "image/heic")},
+                    )
+                )
+                for i in range(42)
+            ]
+            try:
+                assert await asyncio.to_thread(two_rendering.wait, 10)
+                assert await asyncio.to_thread(queued.wait, 20)
+                assert submissions == 2
+                session = await asyncio.wait_for(client.get("/api/session"), timeout=3)
+                assert session.status_code == 200
+                other = io.BytesIO()
+                Image.new("RGB", (20, 20), "red").save(other, "HEIF")
+                with_thumb = await asyncio.wait_for(
+                    client.post(
+                        f"/api/albums/{album}/media",
+                        files={
+                            "file": ("other.heic", other.getvalue(), "image/heic"),
+                            "thumb": ("thumb.jpg", jpeg(), "image/jpeg"),
+                        },
+                    ),
+                    timeout=5,
+                )
+                assert with_thumb.status_code == 201
+            finally:
+                release.set()
+            responses = await asyncio.wait_for(asyncio.gather(*jobs), timeout=60)
+            assert all(response.status_code in (200, 201) for response in responses)
+            assert all(response.json()["has_thumb"] for response in responses)
+            assert sum(response.status_code == 201 for response in responses) == 1
+            assert maximum == 2
+
+    run_async(exercise())
+
+
+def test_heic_upload_valid_thumbnail_bypasses_server_render(
+    owner: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    buffer = io.BytesIO()
+    Image.new("RGB", (20, 20), "teal").save(buffer, "HEIF")
+
+    def unexpected_render(*args, **kwargs):
+        pytest.fail("valid browser thumbnail must not trigger fallback rendering")
+
+    monkeypatch.setattr(images, "render", unexpected_render)
+    response = upload(owner, create_album(owner), "phone.heic", buffer.getvalue(), jpeg())
+    assert response.status_code == 201
+    assert response.json()["has_thumb"]
+
+
+def test_cancelled_heic_upload_still_invalidates_and_records(
+    owner: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    album = create_album(owner)
+    buffer = io.BytesIO()
+    Image.new("RGB", (20, 20), "teal").save(buffer, "HEIF")
+    rendering = threading.Event()
+    release = threading.Event()
+    recorded = threading.Event()
+    cleared = threading.Event()
+    original_render = images.render
+    original_clear = pixel.app.SharedAlbums.clear
+    original_record = owner.app.state.audit.record
+
+    def blocked_render(data: bytes, size: int = images.PREVIEW_SIZE) -> bytes | None:
+        rendering.set()
+        if not release.wait(timeout=15):
+            raise RuntimeError("render wait timed out")
+        return original_render(data, size)
+
+    def clear(shared):
+        original_clear(shared)
+        cleared.set()
+
+    def record(event, **fields):
+        original_record(event, **fields)
+        if event == "upload":
+            recorded.set()
+
+    monkeypatch.setattr(images, "render", blocked_render)
+    monkeypatch.setattr(pixel.app.SharedAlbums, "clear", clear)
+    monkeypatch.setattr(owner.app.state.audit, "record", record)
+
+    async def exercise() -> None:
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=owner.app),
+            base_url="http://testserver",
+            headers={"X-Pixel": "1"},
+            cookies=owner.cookies,
+        ) as client:
+            job = asyncio.create_task(
+                client.post(
+                    f"/api/albums/{album}/media",
+                    files={"file": ("phone.heic", buffer.getvalue(), "image/heic")},
+                )
+            )
+            try:
+                assert await asyncio.to_thread(rendering.wait, 5)
+                job.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await job
+            finally:
+                release.set()
+            assert await asyncio.to_thread(recorded.wait, 10)
+            assert cleared.is_set()
+
+    run_async(exercise())
 
 
 def test_rendering_drops_metadata_and_survives_damage() -> None:
