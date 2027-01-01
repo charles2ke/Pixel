@@ -187,6 +187,15 @@ class SharedAlbums:
             raise _unavailable()
         return shared
 
+    def open_cached(self, share_id: str, secret: str) -> SharedAlbum | None:
+        """Like :meth:`open` for a warm snapshot; ``None`` if it needs a repository read."""
+        found, shared = self._cached(share_id)
+        if not found:
+            return None
+        if shared is None or not hmac.compare_digest(str(shared.share.get("secret_sha256")), _digest(secret)):
+            raise _unavailable()
+        return shared
+
     def granted(self, share_id: str, grant: str | None) -> SharedAlbum:
         """Return what a link shares to a visitor who opened it before."""
         if not grant or not hmac.compare_digest(grant.encode(), self.grant(share_id).encode()):

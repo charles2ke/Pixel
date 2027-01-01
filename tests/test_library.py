@@ -613,6 +613,79 @@ def test_cancelled_heic_upload_still_invalidates_and_records(
     run_async(exercise())
 
 
+def test_shutdown_drains_running_work_before_last_audit_flush(
+    full: Settings, github: Github, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state, _ = github
+    client = make_client(full)
+    sign_in(client, OWNER)
+    album = create_album(client)
+    share = client.post(f"/api/albums/{album}/shares", json={"days": 1}).json()
+    buffer = io.BytesIO()
+    Image.new("RGB", (20, 20), "teal").save(buffer, "HEIF")
+    rendering = threading.Event()
+    reading = threading.Event()
+    release = threading.Event()
+    reads = 0
+    original_render = images.render
+    original_read = pixel.app.SharedAlbums._read
+
+    def blocked_render(data: bytes, size: int = images.PREVIEW_SIZE) -> bytes | None:
+        rendering.set()
+        if not release.wait(timeout=15):
+            raise RuntimeError("render wait timed out")
+        return original_render(data, size)
+
+    def blocked_read(db, share_id):
+        nonlocal reads
+        reads += 1
+        reading.set()
+        if not release.wait(timeout=15):
+            raise RuntimeError("snapshot wait timed out")
+        return original_read(db, share_id)
+
+    monkeypatch.setattr(images, "render", blocked_render)
+    monkeypatch.setattr(pixel.app.SharedAlbums, "_read", staticmethod(blocked_read))
+
+    async def exercise() -> None:
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=client.app),
+            base_url="http://testserver",
+            headers={"X-Pixel": "1"},
+            cookies=client.cookies,
+        ) as browser:
+            async with client.app.router.lifespan_context(client.app):
+                upload_job = asyncio.create_task(
+                    browser.post(
+                        f"/api/albums/{album}/media",
+                        files={"file": ("phone.heic", buffer.getvalue(), "image/heic")},
+                    )
+                )
+                _, _, share_id, secret = share["link"].split("/")
+                url = f"/api/shared/{share_id}/open"
+                running = asyncio.create_task(browser.post(url, json={"secret": secret}))
+                assert await asyncio.to_thread(rendering.wait, 5)
+                assert await asyncio.to_thread(reading.wait, 5)
+                queued = asyncio.create_task(browser.post(url, json={"secret": secret}))
+                await asyncio.sleep(0.2)
+                upload_job.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await upload_job
+                threading.Timer(0.5, release.set).start()
+            events = [
+                json.loads(content)["event"]
+                for path, content in state.files(AUDIT_REPO).items()
+                if path.startswith("data/audit/")
+            ]
+            assert "upload" in events
+            assert "open_share" in events
+            results = await asyncio.gather(running, queued, return_exceptions=True)
+            assert isinstance(results[1], BaseException)  # queued work was cancelled
+            assert reads == 1
+
+    run_async(exercise())
+
+
 def test_rendering_drops_metadata_and_survives_damage() -> None:
     clean = images.render(gps_photo())
     assert clean and not Image.open(io.BytesIO(clean)).getexif()
@@ -1311,7 +1384,7 @@ def test_warm_share_bypasses_blocked_snapshot_reload(
     monkeypatch.setattr(pixel.app.SharedAlbums, "_cached", force_cold)
     monkeypatch.setattr(pixel.app.SharedAlbums, "_read", staticmethod(pause_cold))
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=5) as pool:
         cold_url = f"/api/shared/{cold['id']}/media/{cold_media}/thumb"
         cold_job = pool.submit(owner.get, cold_url)
         try:
@@ -1320,9 +1393,23 @@ def test_warm_share_bypasses_blocked_snapshot_reload(
             warm_view = pool.submit(owner.get, f"/api/shared/{warm['id']}/media/{warm_media}/view")
             assert warm_thumb.result(timeout=10).status_code == 200
             assert warm_view.result(timeout=10).status_code == 200
+            warm_open = pool.submit(open_link, owner, warm["link"])
+            wrong_open = pool.submit(open_link, owner, warm["link"], "wrong")
+            assert warm_open.result(timeout=10).status_code == 200
+            assert wrong_open.result(timeout=10).status_code == 404
         finally:
             release.set()
         assert cold_job.result(timeout=15).status_code == 200
+
+    # An unexpected error must not keep the visitor's throttle reservation.
+    for _ in range(31):
+        with pytest.raises(UnicodeEncodeError):
+            owner.post(
+                f"/api/shared/{warm['id']}/open",
+                content=rb'{"secret":"\ud800"}',
+                headers={"Content-Type": "application/json"},
+            )
+    assert open_link(owner, warm["link"]).status_code == 200
 
 
 def test_cancelled_share_open_preserves_throttle_reservations(

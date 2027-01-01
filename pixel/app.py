@@ -168,6 +168,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     upload_pool = ThreadPoolExecutor(max_workers=40, thread_name_prefix="pixel-upload")
     upload_render_slots = asyncio.Semaphore(2)
     upload_slots = asyncio.Semaphore(40)
+    executors = (
+        video_scan_pool,
+        shared_photo_pool,
+        share_snapshot_pool,
+        preview_pool,
+        upload_render_pool,
+        upload_pool,
+    )
     last_purge = [float("-inf")]
     audit_log = AuditLog(settings)
     anonymous_db = store.open_db(settings, None)
@@ -184,6 +192,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
+            # Running work may still record events: drop what is queued and wait
+            # for the rest before the audit log makes its last flush.
+            for executor in executors:
+                executor.shutdown(wait=False, cancel_futures=True)
+            for executor in executors:
+                executor.shutdown()
             audit_log.stop()
 
     app = FastAPI(title="Pixel", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -1058,6 +1072,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         record(request, who, "revoke_share", album=share.get("album"), share=share["_id"])
         return {"ok": True}
 
+    def admit(request: Request, response: Response, share_id: str, shared: SharedAlbum) -> dict[str, Any]:
+        response.set_cookie(
+            SHARE_COOKIE,
+            shared_albums.grant(share_id),
+            httponly=True,
+            samesite="strict",
+            secure=settings.cookie_secure if settings.cookie_secure is not None else is_https(request),
+            path=f"/api/shared/{share_id}",
+        )
+        record(request, None, "open_share", album=shared.album["_id"], share=share_id)
+        return shared.public()
+
     def open_share(
         request: Request, response: Response, share_id: str, secret: str, address: str | None
     ) -> dict[str, Any]:
@@ -1071,16 +1097,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise
         finally:
             share_throttle.finish(address, failed=failed)
-        response.set_cookie(
-            SHARE_COOKIE,
-            shared_albums.grant(share_id),
-            httponly=True,
-            samesite="strict",
-            secure=settings.cookie_secure if settings.cookie_secure is not None else is_https(request),
-            path=f"/api/shared/{share_id}",
-        )
-        record(request, None, "open_share", album=shared.album["_id"], share=share_id)
-        return shared.public()
+        return admit(request, response, share_id, shared)
 
     @app.post("/api/shared/{share_id}/open", dependencies=[Depends(csrf)])
     async def open_shared_album(
@@ -1095,6 +1112,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(
                 429, "Too many attempts. Try again later.", headers={"Retry-After": str(wait)}
             )
+        # A warm link needs no repository read, so it must not queue behind one.
+        try:
+            cached = shared_albums.open_cached(share_id, secret)
+        except store.StoreError:
+            share_throttle.finish(address, failed=True)
+            record(request, None, "share_denied", share=share_id)
+            raise
+        except BaseException:
+            share_throttle.finish(address, failed=False)
+            raise
+        if cached is not None:
+            share_throttle.finish(address, failed=False)
+            return admit(request, response, share_id, cached)
         try:
             task = share_snapshot_pool.submit(open_share, request, response, share_id, secret, address)
         except BaseException:
