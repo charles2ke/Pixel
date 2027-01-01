@@ -565,7 +565,7 @@ def test_cancelled_heic_upload_still_invalidates_and_records(
     recorded = threading.Event()
     cleared = threading.Event()
     original_render = images.render
-    original_clear = pixel.app.SharedAlbums.clear
+    original_forget = pixel.app.SharedAlbums.forget
     original_record = owner.app.state.audit.record
 
     def blocked_render(data: bytes, size: int = images.PREVIEW_SIZE) -> bytes | None:
@@ -574,9 +574,10 @@ def test_cancelled_heic_upload_still_invalidates_and_records(
             raise RuntimeError("render wait timed out")
         return original_render(data, size)
 
-    def clear(shared):
-        original_clear(shared)
-        cleared.set()
+    def forget(shared, *albums, **kwargs):
+        original_forget(shared, *albums, **kwargs)
+        if album in albums:
+            cleared.set()
 
     def record(event, **fields):
         original_record(event, **fields)
@@ -584,7 +585,7 @@ def test_cancelled_heic_upload_still_invalidates_and_records(
             recorded.set()
 
     monkeypatch.setattr(images, "render", blocked_render)
-    monkeypatch.setattr(pixel.app.SharedAlbums, "clear", clear)
+    monkeypatch.setattr(pixel.app.SharedAlbums, "forget", forget)
     monkeypatch.setattr(owner.app.state.audit, "record", record)
 
     async def exercise() -> None:
@@ -1105,6 +1106,79 @@ def test_trashed_photos_leave_an_open_share_at_once(owner: TestClient) -> None:
     owner.delete(f"/api/media/{media}")
     assert owner.get(f"/api/shared/{share['id']}/media/{media}/thumb").status_code == 404
     assert open_link(owner, share["link"]).json()["items"] == []
+
+
+def test_changes_reread_only_the_share_links_they_affect(github: Github, owner: TestClient) -> None:
+    state, _ = github
+
+    def data_reads() -> int:
+        prefix = f"/repos/{DATA_REPO}/"
+        return sum(method == "GET" and path.startswith(prefix) for method, path in state.requests)
+
+    def share(album: str) -> dict:
+        return owner.post(f"/api/albums/{album}/shares", json={"days": 1}).json()
+
+    def titles(link: str) -> list[str]:
+        return [item["title"] for item in open_link(owner, link).json()["items"]]
+
+    def assert_warm(link: str) -> None:
+        before = data_reads()
+        assert open_link(owner, link).status_code == 200
+        assert data_reads() == before
+
+    party, other, target = (create_album(owner, name) for name in ("Party", "Other", "Target"))
+    photo = upload(owner, party, "a.jpg", jpeg(), jpeg()).json()["id"]
+    untouched, shared, destination = share(other), share(party), share(target)
+    for link in (untouched, shared, destination):
+        assert open_link(owner, link["link"]).status_code == 200
+
+    owner.patch(f"/api/media/{photo}", json={"title": "Cake"})
+    assert titles(shared["link"]) == ["Cake"]
+    assert_warm(untouched["link"])
+    assert_warm(destination["link"])
+
+    moved = owner.post(f"/api/albums/{party}/media/move", json={"ids": [photo], "album": target})
+    assert moved.status_code == 200, moved.text
+    assert titles(shared["link"]) == []
+    assert titles(destination["link"]) == ["Cake"]
+    assert_warm(untouched["link"])
+
+    # A new link and a revoked one take effect at once, without rereading the others.
+    added = share(party)
+    assert open_link(owner, added["link"]).status_code == 200
+    assert owner.delete(f"/api/shares/{added['id']}").status_code == 200
+    assert open_link(owner, added["link"]).status_code == 404
+    for link in (untouched, shared, destination):
+        assert_warm(link["link"])
+
+    # Restoring brings back a deleted album, including a link already found unavailable.
+    assert owner.delete(f"/api/albums/{target}?with_media=true").status_code == 200
+    assert open_link(owner, destination["link"]).status_code == 404
+    assert owner.post("/api/trash/restore", json={"ids": [photo]}).status_code == 200
+    assert titles(destination["link"]) == ["Cake"]
+    assert_warm(untouched["link"])
+
+
+@pytest.mark.parametrize("related", [False, True])
+def test_share_read_overlapping_a_change_is_cached_only_if_unaffected(
+    full: Settings, owner: TestClient, monkeypatch: pytest.MonkeyPatch, related: bool
+) -> None:
+    from pixel import shares
+
+    album = create_album(owner)
+    created = owner.post(f"/api/albums/{album}/shares", json={"days": 1}).json()
+    secret = created["link"].rsplit("/", 1)[1]
+    cached = shares.SharedAlbums(full)
+    read = cached._read
+
+    def change_during_read(db: object, share_id: str) -> shares.SharedAlbum:
+        shared = read(db, share_id)
+        cached.forget(album if related else uuid4().hex)
+        return shared
+
+    monkeypatch.setattr(cached, "_read", change_during_read)
+    assert cached.open(created["id"], secret)
+    assert (cached.open_cached(created["id"], secret) is None) == related
 
 
 def test_share_links_need_a_server_token_and_a_sensible_lifetime(

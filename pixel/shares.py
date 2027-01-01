@@ -161,7 +161,12 @@ class SharedAlbums:
         self._key = secrets.token_bytes(32)
         self._lock = threading.Lock()
         self._cache: dict[str, tuple[float, SharedAlbum | None]] = {}
+        # Counts changes, so that a read overlapping a relevant one is not cached.
         self._generation = 0
+        self._cleared = 0
+        self._restored = 0
+        self._changed: dict[str, int] = {}  # album or share ID -> its last change
+        self._index_generation = 0
         self._index: tuple[float, frozenset[str]] | None = None
         self._index_retry_at = 0.0
         self._lookups: deque[float] = deque()
@@ -169,12 +174,38 @@ class SharedAlbums:
         self._reading = threading.Lock()
 
     def clear(self) -> None:
-        """Forget everything after a change, so that it shows immediately."""
+        """Forget everything, after a change of unknown extent."""
         with self._lock:
+            self._generation += 1
+            self._cleared = self._generation
             self._cache.clear()
+        self.forget_index()
+
+    def forget_index(self) -> None:
+        """Read the share IDs again, so that a new link works immediately."""
+        with self._lock:
+            self._index_generation += 1
             self._index = None
             self._index_retry_at = 0.0
+
+    def forget(self, *albums: str, share_id: str | None = None, restored: bool = False) -> None:
+        """Drop only what a change affects, so that it shows immediately.
+
+        Other links stay warm: reading them again would use up the shared lookup
+        budget. ``restored`` also forgets unavailable links, whose album may be back.
+        """
+        changed = set(albums)
+        if share_id is not None:
+            changed.add(share_id)
+        with self._lock:
             self._generation += 1
+            if restored:
+                self._restored = self._generation
+            for key in changed:
+                self._changed[key] = self._generation
+            for key, (_, shared) in list(self._cache.items()):
+                if key in changed or (restored if shared is None else shared.album["_id"] in changed):
+                    del self._cache[key]
 
     def grant(self, share_id: str) -> str:
         """Return the cookie value proving that a visitor presented the link's secret."""
@@ -262,13 +293,13 @@ class SharedAlbums:
                 raise StoreError("Share lookup is temporarily unavailable. Try again later.", 503)
         self._reserve_lookup()
         with self._lock:
-            generation = self._generation
+            generation = self._index_generation
             self._index_retry_at = time.monotonic() + CACHE_SECONDS
         snapshot = db.at(db.resolve_ref(refresh=True))
         paths = tree_blobs(snapshot, snapshot.collection_path(SHARES))
         ids = frozenset(share_id for path in paths if (share_id := GitDb.id_from_path(path)) is not None)
         with self._lock:
-            if generation == self._generation:
+            if generation == self._index_generation:
                 self._index = (time.monotonic() + CACHE_SECONDS, ids)
         return ids
 
@@ -296,14 +327,15 @@ class SharedAlbums:
                 pass
             else:
                 with self._lock:
-                    if generation == self._generation:
+                    if generation >= max(self._cleared, self._restored, self._changed.get(share_id, 0)):
                         self._cache.pop(share_id, None)
                         while len(self._cache) >= MAX_CACHED:
                             del self._cache[next(iter(self._cache))]
                         self._cache[share_id] = (time.monotonic() + CACHE_SECONDS, None)
             raise
         with self._lock:
-            if generation == self._generation:  # nothing changed while reading
+            changed = (self._changed.get(key, 0) for key in (share_id, shared.album["_id"]))
+            if generation >= max(self._cleared, *changed):  # nothing relevant changed while reading
                 self._cache.pop(share_id, None)
                 while len(self._cache) >= MAX_CACHED:
                     del self._cache[next(iter(self._cache))]

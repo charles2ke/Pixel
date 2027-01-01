@@ -305,14 +305,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if request.headers.get(CSRF_HEADER) != "1":
             raise HTTPException(403, "missing request header")
 
-    def mutation(call: Any) -> Any:
-        """Run a store mutation, invalidating share snapshots on success or ambiguous GitHub failure."""
+    def mutation(call: Any, albums: Any) -> Any:
+        """Run a store mutation, invalidating share snapshots on success or ambiguous GitHub failure.
+
+        ``albums`` maps the result to the albums it changed; an ambiguous failure forgets all.
+        """
         try:
             result = call()
         except GitDbError:
             shared_albums.clear()
             raise
-        shared_albums.clear()
+        shared_albums.forget(*albums(result))
         return result
 
     def read_limited(upload: UploadFile, limit: int) -> bytes | None:
@@ -486,7 +489,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             log.warning("could not empty the trash: %s", exc)
             return
         if purged:
-            shared_albums.clear()
             record(request, who, "purge_expired", count=purged)
 
     def viewer_clock(offset: int, name: str | None) -> ZoneInfo | None:
@@ -653,7 +655,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         album = mutation(
             lambda: store.create_album(
                 who.db, payload.get("title"), payload.get("description"), who.login or ""
-            )
+            ),
+            lambda _: (),  # a new album has no links yet
         )
         record(request, who, "create_album", album=album.get("_id"))
         return store.public_album(album)
@@ -672,7 +675,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         changes = {key: payload[key] for key in ("title", "description", "cover") if key in payload}
         if not changes:
             raise HTTPException(422, "nothing to change")
-        found = mutation(lambda: store.update_album(who.db, album_id, changes))
+        found = mutation(lambda: store.update_album(who.db, album_id, changes), lambda found: (found["_id"],))
         record(request, who, "update_album", album=found["_id"], fields=",".join(sorted(changes)))
         return store.public_album(found)
 
@@ -682,7 +685,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         deleted = mutation(
             lambda: store.delete_album(
                 settings, who.db, album_id, with_media=with_media, actor=who.login or ""
-            )
+            ),
+            lambda _: (store.check_id(album_id, "album"),),
         )
         record(request, who, "trash_album" if deleted else "delete_album", album=album_id, count=deleted)
         return {"ok": True, "deleted": deleted}
@@ -770,7 +774,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     shared_albums.clear()
                     raise
                 if created:
-                    shared_albums.clear()
+                    shared_albums.forget(item["album"])
                     record(request, who, "upload", album=item["album"], media=item["_id"], size=item["size"])
                 return item, created
 
@@ -798,7 +802,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.delete("/api/media/{media_id}", dependencies=[Depends(csrf)])
     def remove_media(request: Request, media_id: str) -> dict[str, bool]:
         who = require_write(request, viewer(request))
-        item = mutation(lambda: store.delete_media(settings, who.db, media_id, who.login or ""))
+        item = mutation(
+            lambda: store.delete_media(settings, who.db, media_id, who.login or ""),
+            lambda item: (str(item.get("album")),),
+        )
         record(request, who, "trash_media", album=item.get("album"), media=media_id)
         return {"ok": True}
 
@@ -808,7 +815,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         changes = {key: payload[key] for key in ("title", "description") if key in payload}
         if not changes:
             raise HTTPException(422, "nothing to change")
-        item = mutation(lambda: store.update_media(who.db, media_id, changes))
+        item = mutation(
+            lambda: store.update_media(who.db, media_id, changes), lambda item: (str(item.get("album")),)
+        )
         record(
             request,
             who,
@@ -829,7 +838,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             shared_albums.clear()
             raise
         if items:
-            shared_albums.clear()
+            sources = (str(item.get("album")) for item in items)
+            shared_albums.forget(*sources, store.check_id(target, "album"))
         record(request, who, "move_media", album=album_id, target=target, count=len(items))
         return {"moved": len(items)}
 
@@ -842,7 +852,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             shared_albums.clear()
             raise
         if items:
-            shared_albums.clear()
+            shared_albums.forget(*(str(item.get("album")) for item in items))
         record(request, who, "trash_media", album=album_id, count=len(items))
         return {"deleted": len(items)}
 
@@ -970,8 +980,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             shared_albums.clear()
             raise
         if changed:
-            shared_albums.clear()
-        if changed:
+            shared_albums.forget(*(str(item.get("album")) for item in changed))
             only = changed[0] if len(changed) == 1 else {}
             record(
                 request,
@@ -1011,7 +1020,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             shared_albums.clear()
             raise
         if items:
-            shared_albums.clear()
+            shared_albums.forget(*(str(item.get("album")) for item in items), restored=True)
         record(
             request,
             who,
@@ -1029,8 +1038,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except GitDbError:
             shared_albums.clear()
             raise
-        if items:
-            shared_albums.clear()
         record(
             request, who, "purge_media", media=items[0]["_id"] if len(items) == 1 else None, count=len(items)
         )
@@ -1056,7 +1063,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except GitDbError:
             shared_albums.clear()
             raise
-        shared_albums.clear()
+        shared_albums.forget_index()
         record(request, who, "create_share", album=share["album"], share=share["_id"])
         return {**public_share(share, {}), "link": f"#/shared/{share['_id']}/{secret}"}
 
@@ -1068,7 +1075,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except GitDbError:
             shared_albums.clear()
             raise
-        shared_albums.clear()
+        shared_albums.forget(share_id=share["_id"])
         record(request, who, "revoke_share", album=share.get("album"), share=share["_id"])
         return {"ok": True}
 
