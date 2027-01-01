@@ -8,6 +8,10 @@ Layout inside the data repository::
     data/_manifest/{albums,media}.json   GitDb manifests (cheap listing)
     media/{album_id}/{media_id}.{ext}    the original photo or video bytes
     media/{album_id}/{media_id}.thumb.jpg  thumbnail shown in the album grid
+    data/trash/{media_id}.json           a deleted photo/video, with pending file cleanup paths
+    media/_trash/{media_id}.*            its files
+    data/shares/{share_id}.json          an expiring share link (see shares.py)
+    data/favourites/{login}.json         what one person marked as favourite (see library.py)
 """
 
 from __future__ import annotations
@@ -32,12 +36,18 @@ from gitdb import (
     validate_id,
 )
 
-from . import metadata
+from . import images, metadata
 from .config import Settings
 from .github import commit_files, create_blob, tree_blobs
 
 ALBUMS = "albums"
 MEDIA = "media"
+TRASH = "trash"
+SHARES = "shares"
+#: Folder of deleted files below the media root. Album ids never start with "_".
+TRASH_FOLDER = "_trash"
+#: Document fields naming a stored file.
+FILE_FIELDS = ("path", "thumb")
 log = logging.getLogger("pixel.store")
 
 #: Sniffed media type -> (kind, file extension). Anything else is rejected, so
@@ -57,6 +67,8 @@ MEDIA_TYPES: dict[str, tuple[str, str]] = {
     "video/webm": ("video", "webm"),
 }
 
+#: Photos only some browsers can show; the others get a JPEG made by the server.
+PREVIEW_TYPES = {"image/heic", "image/heif"}
 THUMB_TYPES = {"image/jpeg", "image/png", "image/webp"}
 MAX_THUMB_BYTES = 2 * 1024 * 1024
 MAX_TITLE = 120
@@ -156,6 +168,11 @@ def clean_text(value: Any, *, limit: int, field: str, required: bool = False, mu
     return text
 
 
+def default_title(filename: str) -> str:
+    """The title of a new item, until someone gives it a better one."""
+    return filename.rsplit(".", 1)[0][:MAX_TITLE] or filename
+
+
 def clean_filename(name: str | None) -> str:
     base = (name or "").replace("\\", "/").rsplit("/", 1)[-1]
     base = re.sub(r"[\x00-\x1f\x7f\"]", "", base).strip()
@@ -196,7 +213,7 @@ def open_db(settings: Settings, token: str | None) -> GitDb:
         pin_ref=False,
         concurrency=8,
         indexes={MEDIA: ["album"]},
-        manifests=[ALBUMS, MEDIA],
+        manifests=[ALBUMS, MEDIA, TRASH, SHARES],
     )
 
 
@@ -212,7 +229,7 @@ def safe_media_path(settings: Settings, path: Any) -> str | None:
 def media_files(settings: Settings, item: dict[str, Any], action: str = "delete") -> list[str]:
     """Return the stored file paths of ``item``, refusing any outside the media folder."""
     files: list[str] = []
-    for field in ("path", "thumb"):
+    for field in FILE_FIELDS:
         value = item.get(field)
         if value is None:
             continue
@@ -225,6 +242,23 @@ def media_files(settings: Settings, item: dict[str, Any], action: str = "delete"
             )
         files.append(path)
     return files
+
+
+def _pending_cleanup(settings: Settings, item: dict[str, Any]) -> dict[str, str]:
+    """Validate the durable file-cleanup journal attached to a trash record."""
+    if "trashed_cleanup" not in item:
+        return {}
+    pending = item["trashed_cleanup"]
+    if not isinstance(pending, dict):
+        raise StoreError("stored cleanup metadata is invalid; purge was aborted", 500)
+    if any(
+        safe_media_path(settings, path) is None
+        or not isinstance(sha, str)
+        or re.fullmatch(r"[0-9a-f]{40}", sha) is None
+        for path, sha in pending.items()
+    ):
+        raise StoreError("stored cleanup metadata is invalid; purge was aborted", 500)
+    return dict(pending)
 
 
 def refresh(db: GitDb, collection: str) -> None:
@@ -321,6 +355,8 @@ def public_media(item: dict[str, Any]) -> dict[str, Any]:
         "size": item.get("size"),
         "has_thumb": bool(item.get("thumb")),
         "taken_at": item.get("taken_at"),
+        "taken_corrected": "taken_original" in item,
+        "camera": item.get("camera"),
         "uploaded_by": item.get("uploaded_by"),
         "created_at": item.get("_created_at"),
     }
@@ -453,10 +489,12 @@ def update_album(db: GitDb, album_id: str, changes: dict[str, Any]) -> dict[str,
         return db.collection(ALBUMS).update(album["_id"], patch, message=f"pixel: edit album {title}")
 
 
-def delete_album(settings: Settings, db: GitDb, album_id: str, *, with_media: bool = False) -> int:
-    """Delete an album; ``with_media`` also deletes everything in it.
+def delete_album(
+    settings: Settings, db: GitDb, album_id: str, *, with_media: bool = False, actor: str = ""
+) -> int:
+    """Delete an album; ``with_media`` also moves everything in it to the trash.
 
-    Returns how many photos and videos were deleted along with the album.
+    Returns how many photos and videos went to the trash along with the album.
     """
     with WRITE_LOCK:
         album = get_album(db, album_id)
@@ -465,21 +503,32 @@ def delete_album(settings: Settings, db: GitDb, album_id: str, *, with_media: bo
             raise StoreError("remove the photos and videos first", 409)
         files = [path for item in items for path in media_files(settings, item)]
         title = album.get("title") or album["_id"]
+        source_shas: dict[str, str] = {}
         if items:
+            trashed, source_shas = _copy_to_trash(settings, db, album, items, actor)
             batch = db.batch(f"pixel: delete album {title} with {_describe(items)}")
-            for item in items:
+            for item, document in zip(items, trashed, strict=True):
                 batch.delete(MEDIA, item["_id"])
+                batch.put(TRASH, item["_id"], document)
             batch.delete(ALBUMS, album["_id"])
             batch.commit()
         else:
             db.collection(ALBUMS).delete(album["_id"], message=f"pixel: delete album {album_id}")
         # The whole folder goes, including files an interrupted earlier change left behind.
         folder = f"{settings.media_root}/{album['_id']}"
-        stale = set(tree_blobs(db, folder))
-        elsewhere = [path for path in files if not path.startswith(folder + "/")]
-        stale.update(_existing_files(db, elsewhere))
-        if stale:
-            commit_files(db, {}, sorted(stale), message=f"pixel: delete files of album {title}")
+        stale = tree_blobs(db, folder)
+        # Item paths are guarded by the hashes copied to the trash. Do not let
+        # the broad stale-file cleanup erase a newer replacement at those paths.
+        item_files = set(files)
+        cleanup = {path: sha for path, sha in stale.items() if path not in item_files}
+        cleanup.update(source_shas)
+        if cleanup:
+            commit_files(
+                db,
+                {},
+                message=f"pixel: delete files of album {title}",
+                delete_if_unchanged=cleanup,
+            )
     return len(items)
 
 
@@ -516,6 +565,12 @@ def _find_copy(db: GitDb, folder: str, album_id: str, sha: str) -> dict[str, Any
     return None
 
 
+def needs_fallback_thumbnail(data: bytes, thumb: bytes | None) -> bool:
+    return sniff(data) in PREVIEW_TYPES and (
+        thumb is None or len(thumb) > MAX_THUMB_BYTES or sniff(thumb) not in THUMB_TYPES
+    )
+
+
 def add_media(
     db: GitDb,
     settings: Settings,
@@ -540,9 +595,13 @@ def add_media(
     if mime not in MEDIA_TYPES:
         raise StoreError("only photos and videos can be uploaded", 415)
     kind, extension = MEDIA_TYPES[mime]
+    fallback = needs_fallback_thumbnail(data, thumb)
     if thumb is not None:
         if len(thumb) > MAX_THUMB_BYTES or sniff(thumb) not in THUMB_TYPES:
             thumb = None
+    if fallback:
+        # The uploading browser could not read the photo, so it sent no thumbnail.
+        thumb = images.render(data, images.THUMB_SIZE)
 
     name = clean_filename(filename)
     folder = f"{settings.media_root}/{album['_id']}"
@@ -562,7 +621,7 @@ def add_media(
 
         document = {
             "album": album["_id"],
-            "title": name.rsplit(".", 1)[0][:MAX_TITLE] or name,
+            "title": default_title(name),
             "filename": name,
             "kind": kind,
             "mime": mime,
@@ -571,8 +630,12 @@ def add_media(
             "thumb": thumb_path,
             "thumb_mime": sniff(thumb) if thumb else None,
             "taken_at": metadata.taken_at(data, mime),
+            "camera": metadata.camera(data, mime),
             "uploaded_by": actor,
         }
+        place = metadata.location(data, mime) if settings.map_enabled else None
+        if place:
+            document["location"] = list(place)
         # Uploading the bytes needs no lock, so parallel uploads overlap here and
         # only the short commit step below is serialized.
         blobs = {target: create_blob(db, content) for target, content in files.items()}
@@ -611,30 +674,70 @@ def update_media(db: GitDb, media_id: str, changes: dict[str, Any]) -> dict[str,
         return db.collection(MEDIA).update(item["_id"], patch, message=f"pixel: edit {_describe([item])}")
 
 
+def _copy_to_trash(
+    settings: Settings, db: GitDb, album: dict[str, Any] | None, items: list[dict[str, Any]], actor: str
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Copy the files of ``items`` to the trash folder and return their trash documents.
+
+    The copies reuse the existing blobs, so no bytes are uploaded. Files that are
+    already missing are skipped: their documents can still be thrown away.
+    """
+    folder = f"{settings.media_root}/{TRASH_FOLDER}"
+    moves = {
+        path: f"{folder}/{path.rsplit('/', 1)[1]}" for item in items for path in media_files(settings, item)
+    }
+    source_shas = _existing_files(db, moves)
+    copies = {moves[path]: sha for path, sha in source_shas.items()}
+    if copies:
+        commit_files(db, {}, message=f"pixel: copy {_describe(items)} to the trash", blobs=copies)
+    trashed_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    documents = []
+    for item in items:
+        document = {**item, "trashed_at": trashed_at, "trashed_by": actor, "trashed_album": album}
+        item_paths = media_files(settings, item)
+        cleanup = {path: source_shas[path] for path in item_paths if path in source_shas}
+        cleanup.update({moves[path]: source_shas[path] for path in item_paths if path in source_shas})
+        document["trashed_cleanup"] = cleanup
+        for field in FILE_FIELDS:
+            if item.get(field) is not None:
+                document[field] = moves[item[field]]
+        documents.append(document)
+    return documents, source_shas
+
+
 def _remove(
     settings: Settings,
     db: GitDb,
     album: dict[str, Any] | None,
     items: list[dict[str, Any]],
     siblings: list[dict[str, Any]] | None = None,
+    actor: str = "",
 ) -> None:
-    """Delete ``items``: documents (and a stale cover) in one commit, then their files."""
-    files = [path for item in items for path in media_files(settings, item)]
+    """Move ``items`` to the trash: documents (and a stale cover) in one commit, then their files."""
+    for item in items:
+        media_files(settings, item)
     gone = [str(item["_id"]) for item in items]
     label = _describe(items)
+    trashed, source_shas = _copy_to_trash(settings, db, album, items, actor)
     batch = db.batch(f"pixel: remove {label}")
-    for item in items:
+    for item, document in zip(items, trashed, strict=True):
         batch.delete(MEDIA, item["_id"])
+        batch.put(TRASH, item["_id"], document)
     if album is not None and album.get("cover") in gone:
         others = siblings if siblings is not None else album_media(db, album["_id"])
         batch.put(ALBUMS, album["_id"], {**album, "cover": _first_other(others, gone)})
     batch.commit()
-    existing = _existing_files(db, files)
-    if existing:
-        commit_files(db, {}, sorted(existing), message=f"pixel: delete files of {label}")
+    if source_shas:
+        commit_files(
+            db,
+            {},
+            message=f"pixel: delete files of {label}",
+            delete_if_unchanged=source_shas,
+        )
 
 
-def delete_media(settings: Settings, db: GitDb, media_id: str) -> dict[str, Any]:
+def delete_media(settings: Settings, db: GitDb, media_id: str, actor: str = "") -> dict[str, Any]:
+    """Move one photo or video to the trash."""
     with WRITE_LOCK:
         item = get_media(db, media_id)
         media_files(settings, item)  # refuse an invalid document before anything is written
@@ -645,19 +748,197 @@ def delete_media(settings: Settings, db: GitDb, media_id: str) -> dict[str, Any]
                 album = db.collection(ALBUMS).get(validate_id(album_id))
             except ValidationError:
                 album = None
-        _remove(settings, db, album, [item])
+        _remove(settings, db, album, [item], actor=actor)
     return item
 
 
-def delete_media_many(settings: Settings, db: GitDb, album_id: str, ids: Any) -> list[dict[str, Any]]:
-    """Delete a selection of an album's photos and videos in one go."""
+def delete_media_many(
+    settings: Settings, db: GitDb, album_id: str, ids: Any, actor: str = ""
+) -> list[dict[str, Any]]:
+    """Move a selection of an album's photos and videos to the trash in one go."""
     wanted = clean_ids(ids)
     with WRITE_LOCK:
         album = get_album(db, album_id)
         siblings = album_media(db, album["_id"])
         items = _pick(siblings, wanted)
-        _remove(settings, db, album, items, siblings)
+        _remove(settings, db, album, items, siblings, actor)
     return items
+
+
+# ------------------------------------------------------------------ trash
+def trash_expiry(settings: Settings, item: dict[str, Any]) -> datetime | None:
+    """Return when a trashed item is deleted for good (``None`` if it says no valid date)."""
+    try:
+        trashed_at = datetime.fromisoformat(str(item.get("trashed_at")))
+    except ValueError:
+        return None
+    return trashed_at.replace(tzinfo=trashed_at.tzinfo or UTC) + timedelta(days=settings.trash_days)
+
+
+def _expired(settings: Settings, item: dict[str, Any], now: datetime) -> bool:
+    expiry = trash_expiry(settings, item)
+    return expiry is not None and expiry <= now
+
+
+def trash_items(db: GitDb) -> list[dict[str, Any]]:
+    refresh(db, TRASH)
+    return list(db.collection(TRASH).all())
+
+
+def list_trash(settings: Settings, db: GitDb) -> list[dict[str, Any]]:
+    """Return what can still be restored, most recently deleted first."""
+    now = datetime.now(UTC)
+    items = [item for item in trash_items(db) if not _expired(settings, item, now)]
+    items.sort(key=lambda item: (str(item.get("trashed_at")), str(item.get("_id"))), reverse=True)
+    found = []
+    for item in items:
+        expiry = trash_expiry(settings, item)
+        found.append(
+            {
+                **public_media(item),
+                "album_title": (item.get("trashed_album") or {}).get("title", ""),
+                "trashed_at": item.get("trashed_at"),
+                "trashed_by": item.get("trashed_by"),
+                "deleted_forever_at": expiry.isoformat() if expiry else None,
+            }
+        )
+    return found
+
+
+def _pick_trash(settings: Settings, db: GitDb, ids: Any) -> list[dict[str, Any]]:
+    wanted = clean_ids(ids)
+    now = datetime.now(UTC)
+    by_id = {str(item["_id"]): item for item in trash_items(db) if not _expired(settings, item, now)}
+    if any(media_id not in by_id for media_id in wanted):
+        raise StoreError("part of the selection is no longer in the trash; reload and try again", 409)
+    return [by_id[media_id] for media_id in wanted]
+
+
+def restore_media(settings: Settings, db: GitDb, ids: Any) -> list[dict[str, Any]]:
+    """Put trashed photos and videos back in their albums, recreating deleted albums."""
+    with WRITE_LOCK:
+        items = _pick_trash(settings, db, ids)
+        refresh(db, ALBUMS)
+        moves: dict[str, str] = {}
+        by_album: dict[str, list[dict[str, Any]]] = {}
+        for item in items:
+            album_id = check_id(str(item.get("album")), "album")
+            by_album.setdefault(album_id, []).append(item)
+            for path in media_files(settings, item, "restore"):
+                moves[path] = f"{settings.media_root}/{album_id}/{path.rsplit('/', 1)[1]}"
+        existing = _existing_files(db, moves)
+        if any(item.get("path") not in existing for item in items):
+            raise StoreError("a file of the selection is missing; nothing was restored", 409)
+        label = _describe(items)
+        copies = {moves[path]: sha for path, sha in existing.items()}
+        destination_shas = _existing_files(db, copies)
+        overwritten = {path: sha for path, sha in destination_shas.items() if copies[path] != sha}
+        if overwritten:
+            raise StoreError("a file at the restore destination has changed; nothing was restored", 409)
+
+        prepare = db.batch(f"pixel: prepare restore cleanup {label}")
+        for item in items:
+            cleanup = _pending_cleanup(settings, item)
+            for path in media_files(settings, item, "restore"):
+                sha = existing.get(path)
+                if sha is not None:
+                    cleanup[path] = sha
+                    cleanup[moves[path]] = sha
+            prepare.put(TRASH, item["_id"], {**item, "trashed_cleanup": cleanup})
+        prepare.commit()
+        commit_files(
+            db,
+            {},
+            message=f"pixel: copy {label} back from the trash",
+            blobs=copies,
+            write_if_unchanged={path: destination_shas.get(path) for path in copies},
+        )
+
+        batch = db.batch(f"pixel: restore {label}")
+        for album_id, members in by_album.items():
+            restored = [str(item["_id"]) for item in members]
+            album = db.collection(ALBUMS).get(album_id)
+            if album is None:
+                album = {"title": "Restored", "description": "", **(members[0].get("trashed_album") or {})}
+                cover = album.get("cover") if album.get("cover") in restored else min(restored)
+                batch.put(ALBUMS, album_id, {**album, "cover": cover})
+            elif not album.get("cover"):
+                batch.put(ALBUMS, album_id, {**album, "cover": min(restored)})
+        for item in items:
+            document = {key: value for key, value in item.items() if not key.startswith("trashed_")}
+            for field in FILE_FIELDS:
+                if item.get(field) is not None:
+                    document[field] = moves[item[field]]
+            batch.delete(TRASH, item["_id"])
+            batch.put(MEDIA, item["_id"], document)
+        batch.commit()
+        try:
+            commit_files(
+                db,
+                {},
+                message=f"pixel: remove restored {label} from the trash",
+                delete_if_unchanged=existing,
+            )
+        except GitDbError as exc:
+            # The restore itself is complete; only unreferenced copies stay behind.
+            log.warning("restored %s but could not clear the trash copies: %s", label, exc)
+    return items
+
+
+def _purge(settings: Settings, db: GitDb, items: list[dict[str, Any]]) -> None:
+    files = [path for item in items for path in media_files(settings, item)]
+    label = _describe(items)
+    existing = _existing_files(db, files)
+    cleanup: dict[str, str] = {}
+    for item in items:
+        pending = _pending_cleanup(settings, item)
+        cleanup.update(pending)
+        if "trashed_cleanup" in item:
+            if any(path in existing and path not in pending for path in media_files(settings, item)):
+                raise StoreError("stored cleanup metadata is incomplete; purge was aborted", 500)
+        else:
+            for path in media_files(settings, item):
+                sha = existing.get(path)
+                if sha is None:
+                    continue
+                cleanup[path] = sha
+                album_id = item.get("album")
+                if isinstance(album_id, str):
+                    try:
+                        album_id = validate_id(album_id)
+                    except ValidationError:
+                        continue
+                    source = f"{settings.media_root}/{album_id}/{path.rsplit('/', 1)[1]}"
+                    cleanup[source] = sha
+    if cleanup:
+        commit_files(
+            db,
+            {},
+            message=f"pixel: permanently delete files of {label}",
+            delete_if_unchanged=cleanup,
+        )
+    batch = db.batch(f"pixel: permanently delete {label}")
+    for item in items:
+        batch.delete(TRASH, item["_id"])
+    batch.commit()
+
+
+def purge_media(settings: Settings, db: GitDb, ids: Any) -> list[dict[str, Any]]:
+    """Delete trashed photos and videos for good (Git history keeps their bytes)."""
+    with WRITE_LOCK:
+        items = _pick_trash(settings, db, ids)
+        _purge(settings, db, items)
+    return items
+
+
+def purge_expired(settings: Settings, db: GitDb) -> int:
+    """Delete everything for good that has been in the trash for longer than allowed."""
+    with WRITE_LOCK:
+        now = datetime.now(UTC)
+        items = [item for item in trash_items(db) if _expired(settings, item, now)][:MAX_SELECTION]
+        if items:
+            _purge(settings, db, items)
+    return len(items)
 
 
 def move_media(
@@ -702,7 +983,7 @@ def move_media(
         for item in items:
             document = dict(item)
             document["album"] = target["_id"]
-            for field in ("path", "thumb"):
+            for field in FILE_FIELDS:
                 if item.get(field) is not None:
                     document[field] = moves[item[field]]
             batch.put(MEDIA, item["_id"], document)

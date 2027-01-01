@@ -1,19 +1,25 @@
-"""When a photo or video was taken, read from the file's own metadata.
+"""When and where a photo or video was taken, read from the file's own metadata.
 
 Only the few bytes involved are parsed, in pure Python: the EXIF block of JPEG,
 PNG, WebP, HEIC/HEIF and AVIF photos and the movie header of MP4, QuickTime,
 M4V and 3GP videos. Malformed or missing metadata yields ``None``: the date is
 a nicety, never a reason to refuse an upload.
+
+:func:`location_free_patches` does the opposite for videos shown to people
+outside the repository: it says which bytes to blank so no location is sent.
 """
 
 from __future__ import annotations
 
 import re
 import struct
+from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime, timedelta
 
 #: EXIF tags in the TIFF structure: IFD0 and the EXIF sub-IFD.
 _EXIF_IFD = 0x8769
+_GPS_IFD = 0x8825
+_MODEL = 0x0110
 _DATE_TIME = 0x0132
 _DATE_TIME_ORIGINAL = 0x9003
 _DATE_TIME_DIGITIZED = 0x9004
@@ -44,22 +50,430 @@ def taken_at(data: bytes, mime: str | None) -> str | None:
     (``2024-07-14T18:32:05``). Videos give UTC (``2024-07-14T16:32:05Z``).
     """
     try:
-        if mime == "image/jpeg":
-            return _exif_date(_jpeg_exif(data))
-        if mime == "image/png":
-            return _exif_date(_png_exif(data))
-        if mime == "image/webp":
-            return _exif_date(_webp_exif(data))
-        if mime in _HEIF:
-            return _exif_date(_heif_exif(data))
         if mime in _MOVIES:
             return _movie_date(data)
+        return _exif_date(_exif(data, mime))
     except (struct.error, ValueError, IndexError, OverflowError):
         return None
-    return None
+
+
+def camera(data: bytes, mime: str | None) -> str | None:
+    """Return the camera model a photo names, or ``None``."""
+    try:
+        header = _tiff(_exif(data, mime))
+    except (struct.error, ValueError, IndexError, OverflowError):
+        return None
+    model = header[2].get(_MODEL) if header else None
+    if not isinstance(model, str):
+        return None
+    return "".join(ch for ch in model if ch.isprintable()).strip() or None
+
+
+def location(data: bytes, mime: str | None) -> tuple[float, float] | None:
+    """Return the ``(latitude, longitude)`` in a photo's EXIF, or ``None``."""
+    try:
+        header = _tiff(_exif(data, mime))
+        if header is None:
+            return None
+        tiff, endian, main = header
+        pointer = main.get(_GPS_IFD)
+        if not isinstance(pointer, int):
+            return None
+        refs = _ifd(tiff, endian, pointer)
+        latitude = _degrees(tiff, endian, pointer, 2)
+        longitude = _degrees(tiff, endian, pointer, 4)
+    except (struct.error, ValueError, IndexError, OverflowError):
+        return None
+    if (
+        latitude is None
+        or longitude is None
+        or refs.get(1) not in ("N", "S")
+        or refs.get(3) not in ("E", "W")
+    ):
+        return None
+    # Receivers without a fix write zeros.
+    if latitude > 90 or longitude > 180 or (latitude == 0 and longitude == 0):
+        return None
+    return (
+        round(-latitude if refs[1] == "S" else latitude, 6),
+        round(-longitude if refs[3] == "W" else longitude, 6),
+    )
+
+
+Patch = tuple[int, bytes | int]
+_MAX_PATCHES = 4096
+
+
+def _add_patch(patches: list[Patch], offset: int, replacement: bytes | int) -> bool:
+    """Add a bounded patch entry without retaining a payload-sized copy."""
+    if len(patches) >= _MAX_PATCHES:
+        return False
+    patches.append((offset, replacement))
+    return True
+
+
+def location_free_patches(data: bytes, mime: str | None) -> list[Patch] | None:
+    """Return patches that drop a video's metadata, sizes unchanged.
+
+    Small replacements are bytes; large erased regions are ``(offset, length)``
+    integer ranges so patch lists do not duplicate each region's contents.
+
+    Only the boxes playback needs are kept; user data, metadata and vendor boxes
+    become blank ``free`` boxes. ``None`` means the file cannot be cleaned: it is
+    damaged, of another format, or carries a telemetry track (GoPro, DJI, ...).
+    """
+    if mime == "video/webm":
+        # WebM metadata is not described by a fixed, safely blankable box layout.
+        return None
+    if mime not in _MOVIES:
+        return None
+    patches: list[Patch] = []
+    try:
+        if not _blank_boxes(data, 0, len(data), _PLAYABLE, patches):
+            return None
+    except (struct.error, ValueError, IndexError, OverflowError):
+        return None
+    return patches
+
+
+def patched(chunks: Iterable[bytes], start: int, patches: list[Patch]) -> Iterator[bytes]:
+    """Apply ``patches`` (see :func:`location_free_patches`) to a stream beginning at ``start``."""
+    position = start
+    for chunk in chunks:
+        end = position + len(chunk)
+        changed = None
+        for offset, replacement in patches:
+            length = replacement if isinstance(replacement, int) else len(replacement)
+            first, last = max(offset, position), min(offset + length, end)
+            if first < last:
+                if changed is None:
+                    changed = bytearray(chunk)
+                if isinstance(replacement, bytes):
+                    value = replacement[first - offset : last - offset]
+                else:
+                    value = bytes(last - first)
+                changed[first - position : last - position] = value
+        yield bytes(changed) if changed is not None else chunk
+        position = end
+
+
+#: Boxes playback needs, by the box holding them (``None``: kept without looking inside).
+_PLAYABLE: dict[bytes, dict | None] = {
+    b"ftyp": None,
+    b"styp": None,
+    b"mdat": None,
+    b"moof": {
+        b"mfhd": None,
+        b"traf": {
+            b"tfhd": None,
+            b"trun": None,
+            b"tfdt": None,
+            b"sdtp": None,
+            b"sbgp": None,
+            b"sgpd": None,
+            b"senc": None,
+            b"saiz": None,
+            b"saio": None,
+        },
+    },
+    b"sidx": None,
+    b"mfra": None,
+    b"moov": {
+        b"mvhd": None,
+        b"mvex": None,
+        b"iods": None,
+        b"trak": {
+            b"tkhd": None,
+            b"edts": None,
+            b"tref": None,
+            b"tapt": None,
+            b"mdia": {
+                b"mdhd": None,
+                b"hdlr": None,
+                b"minf": {
+                    b"vmhd": None,
+                    b"smhd": None,
+                    b"hmhd": None,
+                    b"nmhd": None,
+                    b"dinf": {b"dref": None},
+                    b"stbl": {
+                        b"stsd": None,
+                        b"stts": None,
+                        b"ctts": None,
+                        b"stsc": None,
+                        b"stsz": None,
+                        b"stz2": None,
+                        b"stco": None,
+                        b"co64": None,
+                        b"stss": None,
+                        b"sdtp": None,
+                        b"sbgp": None,
+                        b"sgpd": None,
+                        b"subs": None,
+                        b"senc": None,
+                        b"saiz": None,
+                        b"saio": None,
+                    },
+                },
+            },
+        },
+    },
+}
+
+_VISUAL_SAMPLE_ENTRIES = {
+    b"avc1",
+    b"avc2",
+    b"avc3",
+    b"avc4",
+    b"hvc1",
+    b"hev1",
+    b"hev2",
+    b"mp4v",
+    b"vp08",
+    b"vp09",
+    b"dvav",
+    b"dva1",
+    b"apcn",
+    b"apch",
+    b"apcs",
+    b"apco",
+    b"ap4h",
+    b"ap4x",
+    b"jpeg",
+}
+_AUDIO_SAMPLE_ENTRIES = {
+    b"mp4a",
+    b"ac-3",
+    b"ec-3",
+    b"Opus",
+    b"alac",
+    b"fLaC",
+    b"enca",
+    b"ac-4",
+    b"mlpa",
+    b"dtsc",
+    b"dtse",
+    b"dtsh",
+    b"dtsl",
+    b"twos",
+    b"sowt",
+    b"lpcm",
+    b"raw ",
+    b"samr",
+    b"sawb",
+    b"ulaw",
+    b"alaw",
+}
+_SAMPLE_ENTRY_BOXES: dict[bytes, dict | None] = {
+    kind: None
+    for kind in (
+        b"avcC",
+        b"hvcC",
+        b"vvcC",
+        b"av1C",
+        b"vpcC",
+        b"esds",
+        b"btrt",
+        b"pasp",
+        b"colr",
+        b"clap",
+        b"fiel",
+        b"gama",
+        b"mdcv",
+        b"clli",
+        b"ccst",
+        b"dac3",
+        b"dec3",
+        b"dOps",
+        b"dfLa",
+        b"alac",
+        b"chan",
+        b"enda",
+        b"frma",
+        b"schm",
+        b"tenc",
+    )
+}
+_SAMPLE_ENTRY_BOXES.update(
+    {
+        b"sinf": {b"frma": None, b"schm": None, b"schi": {b"tenc": None}},
+        b"wave": {b"esds": None, b"frma": None, b"enda": None},
+    }
+)
+
+
+def _blank_boxes(
+    data: bytes, start: int, end: int, keep: dict[bytes, dict | None], patches: list[Patch]
+) -> bool:
+    position = start
+    for kind, payload, payload_end in _boxes(data, start, end):
+        if kind not in keep:
+            if not _add_patch(patches, position + 4, b"free"):
+                return False
+            if not _add_patch(patches, payload, payload_end - payload):
+                return False
+        elif kind == b"hdlr":
+            if (
+                payload + 24 > payload_end
+                or data[payload : payload + 8] != bytes(8)
+                or data[payload + 12 : payload + 24] != bytes(12)
+            ):
+                return False
+            if payload + 24 < payload_end and not _add_patch(
+                patches, payload + 24, payload_end - payload - 24
+            ):
+                return False
+        elif kind in (
+            b"mvex",
+            b"mfra",
+            b"edts",
+            b"tref",
+            b"tapt",
+            b"sbgp",
+            b"sgpd",
+            b"esds",
+            b"hvcC",
+            b"vvcC",
+            b"av1C",
+            b"iods",
+            b"schm",
+            b"dfLa",
+        ):
+            # These containers and group descriptions have no validated
+            # playback-only layout here. Descriptors, codec configurations, scheme and FLAC boxes
+            # can include private metadata; do not expose their opaque payloads.
+            return False
+        elif kind == b"frma" and data[payload:payload_end] in (b"av01", b"dav1", b"vvc1", b"vvi1"):
+            return False
+        elif kind == b"stsd":
+            if not _blank_sample_descriptions(data, payload, payload_end, patches):
+                return False
+        elif kind == b"dref":
+            if not _safe_data_references(data, payload, payload_end):
+                return False
+        elif kind == b"mvhd":
+            version = data[payload] if payload < payload_end else -1
+            size = {0: 100, 1: 112}.get(version)
+            if size is None or payload_end - payload != size or data[payload + 1 : payload + 4] != bytes(3):
+                return False
+            shift = 12 if version == 1 else 0
+            if data[payload + 26 + shift : payload + 36 + shift] != bytes(10) or data[
+                payload + 72 + shift : payload + 96 + shift
+            ] != bytes(24):
+                return False
+        elif kind == b"tkhd":
+            version = data[payload] if payload < payload_end else -1
+            size = {0: 84, 1: 96}.get(version)
+            if size is None or payload_end - payload != size:
+                return False
+            flags = _uint(data, payload + 1, 3)
+            if flags & ~0xF:
+                return False
+            id_shift = 8 if version == 1 else 0
+            duration_shift = 12 if version == 1 else 0
+            if (
+                data[payload + 16 + id_shift : payload + 20 + id_shift] != bytes(4)
+                or data[payload + 24 + duration_shift : payload + 32 + duration_shift] != bytes(8)
+                or data[payload + 38 + duration_shift : payload + 40 + duration_shift] != bytes(2)
+            ):
+                return False
+        elif kind == b"mdhd":
+            version = data[payload] if payload < payload_end else -1
+            size = {0: 24, 1: 36}.get(version)
+            if size is None or payload_end - payload != size or data[payload + 1 : payload + 4] != bytes(3):
+                return False
+            shift = 12 if version == 1 else 0
+            if data[payload + 20 + shift] & 0x80 or data[
+                payload + 22 + shift : payload + 24 + shift
+            ] != bytes(2):
+                return False
+        elif kind == b"colr" and keep is _SAMPLE_ENTRY_BOXES:
+            if data[payload : payload + 4] in (b"prof", b"rICC"):
+                if not _add_patch(patches, position + 4, b"free"):
+                    return False
+                if not _add_patch(patches, payload, payload_end - payload):
+                    return False
+            elif (data[payload : payload + 4], payload_end - payload) not in ((b"nclx", 11), (b"nclc", 10)):
+                return False
+        else:
+            inner = keep[kind]
+            if kind == b"trak" and not _plain_track(data, payload, payload_end):
+                return False
+            if inner is not None and not _blank_boxes(data, payload, payload_end, inner, patches):
+                return False
+        position = payload_end
+    return position == end
+
+
+def _blank_sample_descriptions(data: bytes, start: int, end: int, patches: list[Patch]) -> bool:
+    """Keep known codec entries and blank unknown child boxes inside sample descriptions."""
+    if start + 8 > end:
+        return False
+    count = _uint(data, start + 4, 4)
+    if count > _MAX_ENTRIES:
+        return False
+    entries = list(_boxes(data, start + 8, end))
+    if len(entries) != count or (entries and entries[-1][2] != end) or (not entries and start + 8 != end):
+        return False
+    for kind, payload, payload_end in entries:
+        if kind in _VISUAL_SAMPLE_ENTRIES:
+            prefix = 78
+        elif kind in _AUDIO_SAMPLE_ENTRIES:
+            if payload + 10 > payload_end:
+                return False
+            version = _uint(data, payload + 8, 2)
+            prefix = {0: 28, 1: 44, 2: 64}.get(version, -1)
+            if prefix < 0:
+                return False
+        else:
+            return False
+        if payload + prefix > payload_end:
+            return False
+        if kind in _VISUAL_SAMPLE_ENTRIES:
+            if not _add_patch(patches, payload + 42, 32):
+                return False
+        if not _blank_boxes(data, payload + prefix, payload_end, _SAMPLE_ENTRY_BOXES, patches):
+            return False
+    return True
+
+
+def _safe_data_references(data: bytes, start: int, end: int) -> bool:
+    """Accept only self-contained URL references, never an opaque external path."""
+    if start + 8 > end:
+        return False
+    count = _uint(data, start + 4, 4)
+    entries = list(_boxes(data, start + 8, end))
+    if count != len(entries) or (entries and entries[-1][2] != end) or (not entries and start + 8 != end):
+        return False
+    return all(
+        kind == b"url " and data[payload : payload + 4] == b"\x00\x00\x00\x01" and payload + 4 == payload_end
+        for kind, payload, payload_end in entries
+    )
+
+
+def _plain_track(data: bytes, start: int, end: int) -> bool:
+    """Whether a track holds pictures, sound or a time code."""
+    media = _box(data, start, end, b"mdia")
+    handler = _box(data, *media, b"hdlr") if media else None
+    if media is None or handler is None:
+        return False
+    kind = data[handler[0] + 8 : handler[0] + 12]
+    return kind in (b"vide", b"soun", b"tmcd")
 
 
 # ------------------------------------------------------------- containers
+def _exif(data: bytes, mime: str | None) -> bytes | None:
+    if mime == "image/jpeg":
+        return _jpeg_exif(data)
+    if mime == "image/png":
+        return _png_exif(data)
+    if mime == "image/webp":
+        return _webp_exif(data)
+    if mime in _HEIF:
+        return _heif_exif(data)
+    return None
+
+
 def _without_header(exif: bytes) -> bytes:
     return exif[len(_EXIF_HEADER) :] if exif.startswith(_EXIF_HEADER) else exif
 
@@ -126,7 +540,7 @@ def _boxes(data: bytes, start: int, end: int):
             header = 16
         elif size == 0:
             size = end - position
-        if size < header:
+        if size < header or position + size > end:
             return
         yield kind, position + header, min(position + size, end)
         position += size
@@ -239,13 +653,37 @@ def _item_extents(data: bytes, start: int, end: int, wanted: int) -> tuple[int, 
 
 
 # ------------------------------------------------------------------ dates
-def _exif_date(tiff: bytes | None) -> str | None:
+def _tiff(tiff: bytes | None) -> tuple[bytes, str, dict[int, int | str]] | None:
+    """Return an EXIF block with its byte order and the entries of its first IFD."""
     if not tiff or len(tiff) < 8:
         return None
     endian = {b"II": "<", b"MM": ">"}.get(tiff[:2])
     if endian is None or struct.unpack_from(endian + "H", tiff, 2)[0] != 42:
         return None
-    main = _ifd(tiff, endian, struct.unpack_from(endian + "I", tiff, 4)[0])
+    return tiff, endian, _ifd(tiff, endian, struct.unpack_from(endian + "I", tiff, 4)[0])
+
+
+def _degrees(tiff: bytes, endian: str, offset: int, wanted: int) -> float | None:
+    """Read the degrees, minutes and seconds (three rationals) of a GPS tag."""
+    if not 8 <= offset <= len(tiff) - 2:
+        return None
+    (count,) = struct.unpack_from(endian + "H", tiff, offset)
+    for index in range(min(count, _MAX_ENTRIES)):
+        tag, kind, number, where = struct.unpack_from(endian + "HHII", tiff, offset + 2 + index * 12)
+        if tag != wanted or kind != 5 or number != 3:
+            continue
+        parts = struct.unpack_from(endian + "6I", tiff, where)
+        if 0 in parts[1::2]:
+            return None
+        return parts[0] / parts[1] + parts[2] / parts[3] / 60 + parts[4] / parts[5] / 3600
+    return None
+
+
+def _exif_date(block: bytes | None) -> str | None:
+    header = _tiff(block)
+    if header is None:
+        return None
+    tiff, endian, main = header
     pointer = main.get(_EXIF_IFD)
     exif = _ifd(tiff, endian, pointer) if isinstance(pointer, int) else {}
     for date, offset in (

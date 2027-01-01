@@ -312,7 +312,7 @@ def test_owner_selects_downloads_moves_and_deletes(
     expect(page).to_have_url(re.compile(rf"#/album/{inbox}/{ids[4]}$"))
     page.once("dialog", lambda dialog: dialog.accept())
     page.locator("#lightbox-delete").click()
-    expect(page.locator("#toast")).to_have_text("Deleted")
+    expect(page.locator("#toast")).to_have_text("Moved to the trash")
     expect(page.locator("#lightbox")).to_be_hidden()
     expect(page).to_have_url(re.compile(rf"#/album/{inbox}$"))
     expect(tiles).to_have_count(2)
@@ -323,7 +323,7 @@ def test_owner_selects_downloads_moves_and_deletes(
     expect(page.locator("#select-all")).to_have_text("Select none")
     page.once("dialog", lambda dialog: dialog.accept())
     page.locator("#selection-delete").click()
-    expect(page.locator("#toast")).to_have_text("Deleted 2 photos and videos")
+    expect(page.locator("#toast")).to_have_text("Moved 2 photos and videos to the trash")
     expect(tiles).to_have_count(0)
     expect(page.locator(".drop-zone")).to_be_visible()
 
@@ -338,14 +338,21 @@ def test_owner_selects_downloads_moves_and_deletes(
     page.locator("#album-menu summary").click()
     page.once("dialog", lambda dialog: dialog.accept())
     page.get_by_role("button", name="🗑 Delete album").click()
-    expect(page.locator("#toast")).to_have_text("Album deleted with 4 photos and videos")
+    expect(page.locator("#toast")).to_have_text("Album deleted, 4 photos and videos moved to the trash")
     expect(page.get_by_role("heading", name="Albums")).to_be_visible()
     expect(page.locator(".album-card", has_text="Inbox")).to_be_visible()
     expect(page.locator(".album-card", has_text="Keepers")).to_have_count(0)
 
-    # Nothing of the seven photos is left in the repository's current files.
-    files = state.files(DATA_REPO)
-    assert not [path for path in files for media in ids if media in path]
+    # The seven photos are only in the trash, and emptying it leaves nothing of them
+    # in the repository's current files.
+    left = [path for path in state.files(DATA_REPO) for media in ids if media in path]
+    assert left and all("trash" in path for path in left)
+    page.locator("#trash-link").click()
+    expect(page.locator(".row")).to_have_count(7)
+    page.once("dialog", lambda dialog: dialog.accept())
+    page.locator("#trash-empty").click()
+    expect(page.locator("#toast")).to_have_text("Permanently deleted 7 photos and videos")
+    assert not [path for path in state.files(DATA_REPO) for media in ids if media in path]
     context.close()
 
 

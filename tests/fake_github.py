@@ -28,6 +28,7 @@ ROLES = {"admin": 3, "write": 2, "read": 1}
 class Repo:
     private: bool = True
     branch: str = "main"
+    size: int = 0  # kilobytes
     blobs: dict[str, bytes] = field(default_factory=dict)
     trees: dict[str, dict[str, str]] = field(default_factory=dict)
     commits: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -152,6 +153,7 @@ def build_app(state: FakeGitHub) -> FastAPI:
             "private": repo.private,
             "visibility": "private" if repo.private else "public",
             "default_branch": repo.branch,
+            "size": repo.size,
         }
         login = state.login_for(request)
         if login:

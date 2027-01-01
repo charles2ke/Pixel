@@ -4,3 +4,5 @@ uvicorn>=0.55
 python-multipart>=0.0.34
 requests>=2.34
 tzdata>=2025.3
+pillow>=13
+pillow-heif>=1.9

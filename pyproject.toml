@@ -15,13 +15,14 @@ dependencies = [
     "python-multipart>=0.0.34",
     "requests>=2.34",
     "tzdata>=2025.3",
+    "pillow>=13",
+    "pillow-heif>=1.9",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=9.2",
     "httpx2>=2.16",
-    "pillow>=13",
     "ruff>=0.17",
     "playwright>=1.65",
     "pytest-playwright>=0.10",

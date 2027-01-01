@@ -96,11 +96,100 @@
       </form>
     </dialog>
 
+    <dialog id="dates-dialog" aria-labelledby="dates-title">
+      <form id="dates-form" method="dialog">
+        <h2 id="dates-title">Fix date taken</h2>
+        <p id="dates-summary" class="muted"></p>
+        <label for="dates-mode">What to do</label>
+        <select id="dates-mode" name="mode">
+          <option value="set">Set the date and time</option>
+          <option value="shift">Move the time forward or back</option>
+          <option value="zone">Set the time zone of the clock</option>
+          <option value="reset">Go back to the date in the file</option>
+        </select>
+        <div data-mode="set" class="field">
+          <label for="dates-taken">Taken at</label>
+          <input id="dates-taken" name="taken" type="datetime-local" min="1800-01-01T00:00" />
+        </div>
+        <div data-mode="shift" class="shift-fields">
+          <div class="field">
+            <label for="dates-direction">Direction</label>
+            <select id="dates-direction" name="direction">
+              <option value="1">Later</option>
+              <option value="-1">Earlier</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="dates-days">Days</label>
+            <input id="dates-days" name="days" type="number" min="0" max="36500" step="1" value="0" required inputmode="numeric" />
+          </div>
+          <div class="field">
+            <label for="dates-hours">Hours</label>
+            <input id="dates-hours" name="hours" type="number" min="0" max="23" step="1" value="0" required inputmode="numeric" />
+          </div>
+          <div class="field">
+            <label for="dates-minutes">Minutes</label>
+            <input id="dates-minutes" name="minutes" type="number" min="0" max="59" step="1" value="0" required inputmode="numeric" />
+          </div>
+        </div>
+        <div data-mode="zone" class="field">
+          <label for="dates-zone">Time zone where it was taken</label>
+          <input id="dates-zone" name="zone" list="dates-zones" maxlength="64" autocomplete="off" spellcheck="false" placeholder="Europe/Paris or +02:00" />
+          <datalist id="dates-zones"></datalist>
+          <p class="muted small">
+            Keeps the time the clock showed. For videos this is right when the phone saved its local time;
+            videos normally hold UTC, and those need no correction.
+          </p>
+        </div>
+        <p class="muted small">The files themselves are never changed.</p>
+        <p id="dates-error" class="error" role="alert" hidden></p>
+        <div class="actions">
+          <button class="button ghost" type="button" data-close>Cancel</button>
+          <button class="button" type="submit" id="dates-submit">Save</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="share-dialog" aria-labelledby="share-title">
+      <form id="share-form" method="dialog">
+        <h2 id="share-title">Share outside GitHub</h2>
+        <p id="share-summary" class="muted"></p>
+        <div id="share-new" class="field">
+          <label for="share-days">The link expires after</label>
+          <select id="share-days" name="days">
+            <option value="1">1 day</option>
+            <option value="7">7 days</option>
+            <option value="30">30 days</option>
+            <option value="90">90 days</option>
+            <option value="365">1 year</option>
+          </select>
+          <p class="muted small">
+            Visitors can only look: no originals, file names or locations. Every visit is in the visitor log
+            when that is switched on.
+          </p>
+        </div>
+        <div id="share-result" class="field" hidden>
+          <label for="share-link">Link</label>
+          <div class="link-row">
+            <input id="share-link" type="text" readonly />
+            <button id="share-copy" class="button" type="button">Copy</button>
+          </div>
+          <p id="share-expiry" class="muted small"></p>
+        </div>
+        <p id="share-error" class="error" role="alert" hidden></p>
+        <div class="actions">
+          <button class="button ghost" type="button" data-close>Close</button>
+          <button class="button" type="submit" id="share-submit">Create link</button>
+        </div>
+      </form>
+    </dialog>
+
     <div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-label="Photo viewer" hidden>
       <div class="lightbox-bar">
         <span id="lightbox-caption" class="caption"></span>
         <span class="spacer"></span>
         <button id="lightbox-play" class="icon-button" type="button" aria-label="Play slideshow" title="Slideshow">▶</button>
+        <button id="lightbox-favourite" class="icon-button" type="button" aria-label="Favourite" title="Favourite (f)" aria-pressed="false" hidden>♡</button>
         <button id="lightbox-info-toggle" class="icon-button" type="button" aria-label="Details" title="Details (i)"
           aria-expanded="false" aria-controls="lightbox-info">ⓘ</button>
         <button id="lightbox-share" class="icon-button" type="button" aria-label="Share a link to this photo" title="Share link">🔗</button>

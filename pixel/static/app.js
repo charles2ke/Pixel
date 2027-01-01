@@ -7,11 +7,14 @@
 const $ = (selector) => document.querySelector(selector);
 const state = {
   session: null,
+  sessionGeneration: 0,
   albums: [],
   album: null,
   items: [],
   index: -1,
-  view: null, // "albums", "album", "memories" or "audit" once that view has rendered
+  view: null, // "albums", "album", "shared", "memories", "audit"… once that view has rendered
+  shared: null, // the share link that is open: { id, secret }
+  favourites: null, // ids of the visitor's favourites, once loaded
   selecting: false,
   selected: new Set(),
   anchor: -1,
@@ -44,15 +47,29 @@ const AUDIT_EVENTS = [
   "view_album",
   "view_media",
   "view_memories",
+  "view_timeline",
+  "view_map",
+  "search",
   "download",
   "download_album",
   "upload",
   "create_album",
   "update_album",
+  "trash_album",
   "delete_album",
   "update_media",
+  "correct_dates",
   "move_media",
+  "trash_media",
   "delete_media",
+  "restore_media",
+  "purge_media",
+  "purge_expired",
+  "create_share",
+  "revoke_share",
+  "open_share",
+  "view_shared_media",
+  "share_denied",
   "access_denied",
 ];
 
@@ -163,6 +180,16 @@ function decodePart(value) {
   }
 }
 
+// Where a photo or video is read from: "thumb", or "view" for what is shown full
+// size. Visitors with a share link have their own addresses, and HEIC photos are
+// shown as a JPEG preview because most browsers cannot display them.
+function mediaUrl(item, what) {
+  const id = encodeURIComponent(item.id);
+  if (state.shared) return `/api/shared/${encodeURIComponent(state.shared.id)}/media/${id}/${what}`;
+  if (what === "view") what = /^image\/hei[cf]$/.test(item.mime || "") ? "preview" : "original";
+  return `/api/media/${id}/${what}`;
+}
+
 const access = () => (state.session && state.session.access) || {};
 
 // ------------------------------------------------------------------ history
@@ -176,7 +203,10 @@ let viewerBack = null;
 
 const albumHash = (id) => `#/album/${encodeURIComponent(id)}`;
 const mediaHash = (albumId, mediaId) => `${albumHash(albumId)}/${encodeURIComponent(mediaId)}`;
-const isMediaHash = () => /^#\/album\/[^/]+\/[^/]+$/.test(location.hash);
+const isMediaHash = () => /^#\/(?:album\/[^/]+|shared\/[^/]+\/[^/]+)\/[^/]+$/.test(location.hash);
+const sharedHash = ({ id, secret }) => `#/shared/${encodeURIComponent(id)}/${encodeURIComponent(secret)}`;
+// The link to the album on screen, whether it is opened by a member or through a share link.
+const openHash = () => (state.shared ? sharedHash(state.shared) : state.album ? albumHash(state.album.id) : null);
 const memoriesHash = (years) => (years ? `#/memories/${years}` : "#/memories");
 
 function setHash(hash, replace = false) {
@@ -199,11 +229,27 @@ function sessionIdentity(session) {
 }
 
 async function loadSession(visit = false) {
-  const previous = state.session;
   const session = await api(`/api/session${visit ? "?visit=1" : ""}`);
-  if (previous && sessionIdentity(previous) !== sessionIdentity(session)) clearUploadState();
+  const previous = state.session;
+  const identityChanged = sessionIdentity(previous) !== sessionIdentity(session);
+  const favouritesChanged = identityChanged || previous?.access?.can_write !== session.access?.can_write;
+  if (favouritesChanged) {
+    state.sessionGeneration += 1;
+    state.favourites = null;
+  }
+  if (previous && identityChanged) clearUploadState();
   state.session = session;
   renderChrome();
+  const current = state.items[state.index];
+  if (favouritesChanged && current && !$("#lightbox").hidden) renderFavourite(current);
+}
+
+let sessionLoading = null;
+function ensureSession() {
+  if (!sessionLoading) {
+    sessionLoading = loadSession(true).finally(() => (sessionLoading = null));
+  }
+  return sessionLoading;
 }
 
 function renderChrome() {
@@ -311,13 +357,13 @@ async function showAlbums() {
     el(
       "div",
       { class: "header-actions" },
-      albums.length ? el("a", { id: "memories-link", class: "button ghost", href: memoriesHash(), text: "✨ Memories" }) : null,
       access().can_write ? el("button", { class: "button", type: "button", onclick: () => openAlbumDialog(), text: "+ New album" }) : null,
     ),
   );
   if (!albums.length) {
     setView(
       header,
+      libraryNav(false),
       el(
         "section",
         { class: "empty" },
@@ -351,7 +397,23 @@ async function showAlbums() {
       ),
     ),
   );
-  setView(header, grid);
+  setView(header, libraryNav(true), grid);
+}
+
+// Links to everything beyond the albums that this visitor can open.
+function libraryNav(hasAlbums) {
+  const { can_write: canWrite, is_admin: isAdmin } = access();
+  const links = [
+    hasAlbums && ["timeline-link", "#/timeline", "🗓 Timeline"],
+    hasAlbums && ["search-link", "#/search", "🔍 Search"],
+    hasAlbums && ["memories-link", memoriesHash(), "✨ Memories"],
+    hasAlbums && state.session.map_enabled && ["map-link", "#/map", "🗺 Map"],
+    hasAlbums && canWrite && ["favourites-link", "#/favourites", "♥ Favourites"],
+    canWrite && ["trash-link", "#/trash", "🗑 Trash"],
+    isAdmin && state.session.sharing_enabled && ["shares-link", "#/shares", "🌐 Share links"],
+    isAdmin && ["storage-link", "#/storage", "💾 Storage"],
+  ].filter(Boolean);
+  return links.length ? el("nav", { class: "chips library-nav", "aria-label": "Library" }, links.map(([id, href, text]) => el("a", { id, class: "chip", href, text }))) : null;
 }
 
 // Loads an album. A quiet refresh keeps the page (and any open viewer) in place.
@@ -447,6 +509,9 @@ function albumMenu(album, canWrite) {
     state.items.length
       ? el("a", { class: "menu-item", href: `/api/albums/${encodeURIComponent(album.id)}/download`, download: "", text: "⬇ Download all (ZIP)" })
       : null,
+    access().is_admin && state.session.sharing_enabled
+      ? el("button", { class: "menu-item", type: "button", onclick: () => openShareDialog(album), text: "🌐 Share outside GitHub" })
+      : null,
     canWrite ? el("button", { class: "menu-item", type: "button", onclick: () => openAlbumDialog(album), text: "✎ Edit album" }) : null,
     canWrite ? el("button", { class: "menu-item danger", type: "button", onclick: () => deleteAlbum(album), text: "🗑 Delete album" }) : null,
   ].filter(Boolean);
@@ -523,7 +588,7 @@ function tile(item, index) {
       "data-index": String(index),
     },
     item.has_thumb
-      ? el("img", { src: `/api/media/${encodeURIComponent(item.id)}/thumb`, alt: item.title, loading: "lazy" })
+      ? el("img", { src: mediaUrl(item, "thumb"), alt: item.title, loading: "lazy" })
       : el("span", { class: "placeholder", text: item.kind === "video" ? "🎬" : "🖼️" }),
     item.kind === "video" ? el("span", { class: "play", "aria-hidden": "true", text: "▶" }) : null,
     el("span", { class: "check", "aria-hidden": "true" }),
@@ -552,6 +617,9 @@ function selectionBar(canWrite) {
       ? el("button", { id: "selection-move", class: "button ghost", type: "button", "data-needs-selection": true, onclick: () => openMove(selectedIds()), text: "Move to…" })
       : null,
     canWrite
+      ? el("button", { id: "selection-dates", class: "button ghost", type: "button", "data-needs-selection": true, onclick: () => openDates(selectedIds()), text: "🕑 Fix dates" })
+      : null,
+    canWrite
       ? el("button", { id: "selection-delete", class: "button danger", type: "button", "data-needs-selection": true, onclick: deleteSelection, text: "🗑 Delete" })
       : null,
     el("button", { class: "icon-button", type: "button", "aria-label": "Stop selecting", title: "Stop selecting", onclick: () => setSelecting(false), text: "✕" }),
@@ -572,6 +640,10 @@ function setSelecting(on) {
   if (on) state.selecting = true;
   else resetSelection();
   updateSelection();
+}
+
+function trashNote() {
+  return `You can restore from the trash for ${plural(state.session.trash_days, "day")}.`;
 }
 
 function setBusy(on) {
@@ -665,7 +737,7 @@ function refreshAfterBulk(albumId, finished) {
 async function deleteSelection() {
   const ids = selectedIds();
   if (!ids.length || state.busy || !state.album) return;
-  const prompt = `Delete ${things(ids.length)} from “${state.album.title}”? They are removed from the repository's current files (git history keeps earlier commits).`;
+  const prompt = `Delete ${things(ids.length)} from “${state.album.title}”? ${trashNote()}`;
   if (!confirm(prompt)) return;
   const albumId = state.album.id;
   let done = 0;
@@ -685,7 +757,7 @@ async function deleteSelection() {
     setBusy(false);
   }
   if (failure) toast(done ? `Deleted ${done} of ${ids.length}, then: ${failure.message}` : failure.message, "error");
-  else toast(`Deleted ${things(deleted)}`);
+  else toast(`Moved ${things(deleted)} to the trash`);
   await refreshAfterBulk(albumId, !failure);
 }
 
@@ -814,13 +886,13 @@ async function saveAlbum(event) {
 async function deleteAlbum(album) {
   const count = state.album && state.album.id === album.id ? state.items.length : 0;
   const prompt = count
-    ? `Delete the album “${album.title}” and its ${things(count)}? They are removed from the repository's current files (git history keeps earlier commits).`
+    ? `Delete the album “${album.title}” and its ${things(count)}? ${trashNote()}`
     : `Delete the album “${album.title}”?`;
   if (!confirm(prompt)) return;
   try {
     const query = count ? "?with_media=true" : "";
     const result = await api(`/api/albums/${encodeURIComponent(album.id)}${query}`, { method: "DELETE" });
-    toast(result.deleted ? `Album deleted with ${things(result.deleted)}` : "Album deleted");
+    toast(result.deleted ? `Album deleted, ${things(result.deleted)} moved to the trash` : "Album deleted");
     location.hash = "#/";
   } catch (error) {
     toast(error.message, "error");
@@ -1166,8 +1238,8 @@ function openLightbox(index, push = true) {
   state.index = index;
   $("#lightbox").hidden = false;
   document.body.classList.add("no-scroll");
-  if (push && opening && state.album) {
-    setHash(mediaHash(state.album.id, item.id));
+  if (push && opening && openHash()) {
+    setHash(`${openHash()}/${encodeURIComponent(item.id)}`);
     state.pushedViewer = true;
   }
   showInfoPanel();
@@ -1189,16 +1261,16 @@ function closeLightbox(fromRoute = false) {
   const tileNode = item && document.querySelector(`.tile[data-id="${CSS.escape(item.id)}"]`);
   if (tileNode) tileNode.focus();
   state.index = -1;
-  if (!fromRoute && state.album && isMediaHash()) {
+  if (!fromRoute && openHash() && isMediaHash()) {
     if (state.pushedViewer) {
       viewerBack = { reopen: null };
       history.back();
-    } else setHash(albumHash(state.album.id), true);
+    } else setHash(openHash(), true);
   }
   state.pushedViewer = false;
 }
 
-// Makes the viewer match a #/album/<id>/<media> link of the album on screen.
+// Makes the viewer match a link to a photo or video of the album on screen.
 function syncViewer(mediaId) {
   const open = !$("#lightbox").hidden;
   if (!mediaId) {
@@ -1209,7 +1281,7 @@ function syncViewer(mediaId) {
   if (index < 0) {
     if (open) closeLightbox(true);
     toast("That photo or video is no longer in this album.", "error");
-    setHash(albumHash(state.album.id), true);
+    setHash(openHash(), true);
     return;
   }
   if (!open) openLightbox(index, false);
@@ -1222,7 +1294,7 @@ function syncViewer(mediaId) {
 function step(delta) {
   if (!state.items.length || $("#lightbox").hidden) return;
   state.index = (state.index + delta + state.items.length) % state.items.length;
-  if (state.album) setHash(mediaHash(state.album.id, state.items[state.index].id), true);
+  if (openHash()) setHash(`${openHash()}/${encodeURIComponent(state.items[state.index].id)}`, true);
   renderLightbox();
 }
 
@@ -1232,33 +1304,32 @@ function renderLightbox() {
   clearTimeout(slideTimer);
   infoEditing = null;
   resetZoom();
-  const id = encodeURIComponent(item.id);
   const stage = $("#lightbox-stage");
   stage.querySelectorAll("video").forEach((video) => video.pause());
   let media;
   if (item.kind === "video") {
     media = el("video", {
-      src: `/api/media/${id}/original`,
+      src: mediaUrl(item, "view"),
       controls: true,
       autoplay: true,
       playsinline: true,
       preload: "metadata",
-      poster: item.has_thumb ? `/api/media/${id}/thumb` : null,
+      poster: item.has_thumb ? mediaUrl(item, "thumb") : null,
       "aria-label": item.title,
     });
     media.addEventListener("error", () => {
-      toast("This video format cannot be played in this browser — use Download.", "error");
+      toast(state.shared ? "This video cannot be played through a share link in this browser." : "This video format cannot be played in this browser — use Download.", "error");
       if (state.playing && media.isConnected) slideAfter(SLIDE_MS);
     });
     media.addEventListener("ended", () => state.playing && media.isConnected && slideAfter(600));
   } else {
-    media = el("img", { src: `/api/media/${id}/original`, alt: item.title });
+    media = el("img", { src: mediaUrl(item, "view"), alt: item.title });
     media.addEventListener("load", () => state.playing && media.isConnected && slideAfter(SLIDE_MS));
     media.addEventListener("error", () => {
       if (item.has_thumb && !media.dataset.fallback) {
         media.dataset.fallback = "1";
-        media.src = `/api/media/${id}/thumb`;
-        toast("This photo format cannot be shown here — use Download for the original.", "error");
+        media.src = mediaUrl(item, "thumb");
+        toast(state.shared ? "This photo can only be shown small here." : "This photo format cannot be shown here — use Download for the original.", "error");
       } else if (state.playing && media.isConnected) slideAfter(SLIDE_MS);
     });
   }
@@ -1272,7 +1343,7 @@ function renderViewerText() {
   const item = state.items[state.index];
   if (!item) return;
   const id = encodeURIComponent(item.id);
-  $("#lightbox-caption").textContent = `${item.title} · ${formatBytes(item.size)} · ${state.index + 1}/${state.items.length}`;
+  $("#lightbox-caption").textContent = [item.title, formatBytes(item.size), `${state.index + 1}/${state.items.length}`].filter(Boolean).join(" · ");
   const stage = $("#lightbox-stage");
   const media = stage.querySelector("img, video");
   if (media && media.tagName === "IMG") media.alt = item.title;
@@ -1290,7 +1361,13 @@ function renderViewerText() {
   download.href = `/api/media/${id}/download`;
   download.setAttribute("download", item.filename || "");
   $("#lightbox-share").setAttribute("aria-label", `Share a link to this ${item.kind === "video" ? "video" : "photo"}`);
-  $("#lightbox-delete").hidden = !access().can_write;
+  // A share link only shows an album: nothing to download, share on or change.
+  const guest = !!state.shared;
+  download.hidden = guest;
+  $("#lightbox-share").hidden = guest;
+  $("#lightbox-info-toggle").hidden = guest;
+  $("#lightbox-delete").hidden = guest || !access().can_write;
+  renderFavourite(item);
   const multiple = state.items.length > 1;
   $("#lightbox-prev").hidden = !multiple;
   $("#lightbox-next").hidden = !multiple;
@@ -1301,12 +1378,12 @@ function renderViewerText() {
 
 async function deleteCurrent() {
   const item = state.items[state.index];
-  if (!item || !confirm(`Delete “${item.title}” from the album? It is removed from the repository's current files (git history keeps earlier commits).`)) return;
+  if (!item || !confirm(`Delete “${item.title}” from the album? ${trashNote()}`)) return;
   try {
     await api(`/api/media/${encodeURIComponent(item.id)}`, { method: "DELETE" });
     const albumId = state.album.id;
     closeLightbox();
-    toast("Deleted");
+    toast("Moved to the trash");
     showAlbum(albumId, true).catch(errorView);
   } catch (error) {
     toast(error.message, "error");
@@ -1609,13 +1686,14 @@ function shareCurrent() {
 
 // ------------------------------------------------------------- info panel
 function showInfoPanel() {
-  $("#lightbox-info").hidden = !state.info;
+  $("#lightbox-info").hidden = !state.info || !!state.shared;
   const toggle = $("#lightbox-info-toggle");
   toggle.setAttribute("aria-expanded", String(state.info));
   toggle.classList.toggle("active", state.info);
 }
 
 function toggleInfo() {
+  if (state.shared) return;
   state.info = !state.info;
   infoEditing = null;
   showInfoPanel();
@@ -1633,7 +1711,8 @@ function renderInfo() {
   const canWrite = access().can_write;
   const isCover = !!state.album && state.album.cover === item.id;
   const facts = [
-    ["Taken", formatTaken(item.taken_at)],
+    ["Taken", formatTaken(item.taken_at) + (item.taken_corrected ? " (corrected)" : "")],
+    ["Camera", item.camera],
     ["File", item.filename],
     ["Type", item.mime || item.kind],
     ["Size", formatBytes(item.size)],
@@ -1656,6 +1735,7 @@ function renderInfo() {
             el("button", { id: "info-edit", class: "button ghost", type: "button", onclick: editInfo, text: "✎ Edit title & caption" }),
             el("button", { id: "info-cover", class: "button ghost", type: "button", disabled: isCover, onclick: setCover, text: isCover ? "★ Album cover" : "☆ Set as album cover" }),
             el("button", { id: "info-move", class: "button ghost", type: "button", onclick: () => openMove([item.id]), text: "Move to…" }),
+            el("button", { id: "info-dates", class: "button ghost", type: "button", onclick: () => openDates([item.id]), text: "🕑 Fix date taken" }),
           )
         : null,
     ].filter(Boolean),
@@ -1856,7 +1936,7 @@ function memoryTile(item) {
     "a",
     { class: `tile memory ${item.kind}`, href: mediaHash(item.album, item.id), "aria-label": label, title: `${item.title} · ${item.album_title}`, "data-id": item.id },
     item.has_thumb
-      ? el("img", { src: `/api/media/${encodeURIComponent(item.id)}/thumb`, alt: item.title, loading: "lazy" })
+      ? el("img", { src: mediaUrl(item, "thumb"), alt: item.title, loading: "lazy" })
       : el("span", { class: "placeholder", text: item.kind === "video" ? "🎬" : "🖼️" }),
     item.kind === "video" ? el("span", { class: "play", "aria-hidden": "true", text: "▶" }) : null,
   );
@@ -1957,6 +2037,752 @@ async function showMemories(years) {
   );
 }
 
+// ----------------------------------------------------------------- library
+function libraryHeader(title, text, ...actions) {
+  return el(
+    "div",
+    { class: "view-header" },
+    el("div", { class: "view-title" }, el("a", { class: "back", href: "#/", text: "‹ Albums" }), el("h1", { text: title }), text ? el("p", { class: "muted", text }) : null),
+    actions.some(Boolean) ? el("div", { class: "header-actions" }, actions) : null,
+  );
+}
+
+function emptyView(icon, text) {
+  return el("section", { class: "empty" }, el("div", { class: "empty-icon", text: icon }), el("p", { class: "muted", text }));
+}
+
+// The month a photo or video belongs to: by the camera's own clock when it has
+// one, and otherwise (video and upload times are UTC) in the visitor's time zone.
+function monthOf(item) {
+  const taken = item.taken_at || "";
+  if (/^\d{4}-\d{2}/.test(taken) && !taken.endsWith("Z")) return taken.slice(0, 7);
+  return localDay(new Date(takenTime(item))).slice(0, 7);
+}
+
+async function showTimeline() {
+  const ticket = routeTicket;
+  loading();
+  const first = await api("/api/timeline");
+  if (ticket !== routeTicket) return;
+  state.view = "timeline";
+  const header = libraryHeader("Timeline", first.total ? `${things(first.total)} from every album, newest first.` : null);
+  if (!first.total) {
+    setView(header, emptyView("🗓", "No photos or videos yet."));
+    return;
+  }
+  const months = new Map();
+  const groups = el("div", {});
+  const add = (items) => {
+    for (const item of items) {
+      const month = monthOf(item);
+      if (!months.has(month)) {
+        const grid = el("div", { class: "media-grid" });
+        months.set(month, grid);
+        const section = el("section", { class: "memories", "data-month": month }, el("h2", { text: formatDay(`${month}-01`, { month: "long", year: "numeric" }) }), grid);
+        const before = [...groups.children].find((existing) => existing.dataset.month < month);
+        groups.insertBefore(section, before || null);
+      }
+      months.get(month).append(memoryTile(item));
+    }
+  };
+  let next = first.next;
+  const more = el("button", { id: "timeline-more", class: "button ghost load-more", type: "button", text: "Show older", hidden: next === null });
+  more.addEventListener("click", async () => {
+    more.disabled = true;
+    try {
+      const page = await api(`/api/timeline?start=${next}`);
+      if (ticket !== routeTicket) return;
+      add(page.items);
+      next = page.next;
+      more.hidden = next === null;
+    } catch (error) {
+      toast(error.message, "error");
+    } finally {
+      more.disabled = false;
+    }
+  });
+  add(first.items);
+  setView(header, groups, more);
+}
+
+async function showSearch(query) {
+  const ticket = routeTicket;
+  const asked = { q: query.get("q") || "", from: query.get("from") || "", to: query.get("to") || "" };
+  const words = el("input", { id: "search-text", name: "q", type: "search", maxlength: "200", value: asked.q, placeholder: "Title, caption, file name, album or camera", autocomplete: "off" });
+  const from = el("input", { id: "search-from", name: "from", type: "date", value: asked.from });
+  const to = el("input", { id: "search-to", name: "to", type: "date", value: asked.to });
+  const form = el(
+    "form",
+    {
+      class: "audit-filters",
+      role: "search",
+      onsubmit: (event) => {
+        event.preventDefault();
+        const params = new URLSearchParams();
+        if (words.value.trim()) params.set("q", words.value.trim());
+        if (from.value) params.set("from", from.value);
+        if (to.value) params.set("to", to.value);
+        if (!params.toString()) toast("Type something to look for, or choose dates.", "error");
+        else location.hash = `#/search?${params}`;
+      },
+    },
+    el("div", { class: "field grow" }, el("label", { for: "search-text", text: "Look for" }), words),
+    el("div", { class: "field" }, el("label", { for: "search-from", text: "From" }), from),
+    el("div", { class: "field" }, el("label", { for: "search-to", text: "To" }), to),
+    el("div", { class: "field-buttons" }, el("button", { id: "search-submit", class: "button", type: "submit", text: "Search" })),
+  );
+  const results = el("div", { id: "search-results" });
+  setView(libraryHeader("Search", "Find photos and videos in every album."), form, results);
+  state.view = "search";
+  if (!asked.q && !asked.from && !asked.to) {
+    words.focus();
+    return;
+  }
+  results.append(el("p", { class: "muted center", text: "Searching…" }));
+  const params = new URLSearchParams({ offset: String(-new Date().getTimezoneOffset()) });
+  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  if (timezone) params.set("timezone", timezone);
+  for (const [key, value] of Object.entries(asked)) if (value) params.set(key, value);
+  let found;
+  try {
+    found = await api(`/api/search?${params}`);
+  } catch (error) {
+    if (error.status !== 422) throw error;
+    if (ticket === routeTicket) results.replaceChildren(el("p", { class: "error", role: "alert", text: error.message }));
+    return;
+  }
+  if (ticket !== routeTicket) return;
+  const shown = found.items.length;
+  results.replaceChildren(
+    el("p", { id: "search-summary", class: "muted small", text: !found.total ? "Nothing found." : shown < found.total ? `The newest ${shown} of ${things(found.total)}.` : `${things(found.total)}, newest first.` }),
+    el("div", { class: "media-grid" }, found.items.map(memoryTile)),
+  );
+}
+
+// -------------------------------------------------------------- favourites
+async function loadFavourites(idsOnly = false) {
+  const endpoint = idsOnly ? "/api/favourites/ids" : "/api/favourites";
+  while (true) {
+    const identity = sessionIdentity(state.session);
+    const generation = state.sessionGeneration;
+    let response;
+    try {
+      response = await api(endpoint);
+    } catch (error) {
+      const currentIdentity = sessionIdentity(state.session);
+      if (generation !== state.sessionGeneration || identity !== currentIdentity) {
+        if (currentIdentity && access().can_write) continue;
+        state.favourites = null;
+        return [];
+      }
+      throw error;
+    }
+    const currentIdentity = sessionIdentity(state.session);
+    if (generation !== state.sessionGeneration || identity !== currentIdentity) {
+      if (currentIdentity && access().can_write) continue;
+      state.favourites = null;
+      return [];
+    }
+    if (idsOnly) {
+      state.favourites = new Set(response.ids);
+      return response.ids;
+    }
+    // The full list omits trashed favourites, so it must not replace the ID cache.
+    return response.items;
+  }
+}
+
+async function showFavourites() {
+  const ticket = routeTicket;
+  loading();
+  const items = await loadFavourites();
+  if (ticket !== routeTicket) return;
+  state.view = "favourites";
+  setView(
+    libraryHeader("Favourites", items.length ? `${things(items.length)} you marked with a heart.` : null),
+    items.length ? el("div", { class: "media-grid" }, items.map(memoryTile)) : emptyView("♡", "Open a photo or video and tap the heart to keep it here."),
+  );
+}
+
+// Favourites are saved in the data repository, so only people who can write to it have them.
+function renderFavourite(item) {
+  const button = $("#lightbox-favourite");
+  button.hidden = !!state.shared || !access().can_write;
+  if (button.hidden) return;
+  const marked = !!state.favourites && state.favourites.has(item.id);
+  button.textContent = marked ? "♥" : "♡";
+  button.setAttribute("aria-pressed", String(marked));
+  button.classList.toggle("active", marked);
+  button.disabled = !state.favourites;
+  if (state.favourites || renderFavourite.loading) return;
+  renderFavourite.loading = true;
+  loadFavourites(true)
+    .catch(() => null) // the heart then stays switched off until the next photo
+    .finally(() => {
+      renderFavourite.loading = false;
+      const current = state.items[state.index];
+      if (state.favourites && current && !$("#lightbox").hidden) renderFavourite(current);
+    });
+}
+
+async function toggleFavourite() {
+  const item = state.items[state.index];
+  const button = $("#lightbox-favourite");
+  if (!item || !state.favourites || button.disabled) return;
+  const favourites = state.favourites;
+  const favourite = !favourites.has(item.id);
+  const identity = sessionIdentity(state.session);
+  const generation = state.sessionGeneration;
+  const stillCurrent = () =>
+    generation === state.sessionGeneration &&
+    identity === sessionIdentity(state.session) &&
+    state.favourites === favourites;
+  const refreshCurrent = () => {
+    if (sessionIdentity(state.session) && access().can_write) loadFavourites(true).catch(() => null);
+  };
+  button.disabled = true;
+  try {
+    await api(`/api/media/${encodeURIComponent(item.id)}/favourite`, { method: "PUT", json: { favourite } });
+    if (!stillCurrent()) refreshCurrent();
+    else {
+      if (favourite) favourites.add(item.id);
+      else favourites.delete(item.id);
+      toast(favourite ? "Added to your favourites" : "Removed from your favourites");
+    }
+  } catch (error) {
+    if (stillCurrent()) toast(error.message, "error");
+    else refreshCurrent();
+  }
+  const current = state.items[state.index];
+  if (current) renderFavourite(current);
+}
+
+// --------------------------------------------------------------------- map
+// An equirectangular world (one unit per degree) drawn from a file that comes
+// with Pixel, so no map service learns where the photos were taken.
+const MAP_WORLD = { x: 0, y: 0, width: 360, height: 180 };
+const MAP_MAX_ZOOM = 512;
+const MAP_CLUSTER = 22; // clusters gather photos within this share of the map's width
+
+function svg(tag, attrs = {}, ...children) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+  node.append(...children);
+  return node;
+}
+
+function mapClusters(points, view) {
+  const cell = view.width / MAP_CLUSTER;
+  const cells = new Map();
+  for (const point of points) {
+    if (point.x < view.x || point.x > view.x + view.width || point.y < view.y || point.y > view.y + view.height) continue;
+    const key = `${Math.floor(point.x / cell)}:${Math.floor(point.y / cell)}`;
+    if (!cells.has(key)) cells.set(key, []);
+    cells.get(key).push(point);
+  }
+  return [...cells.values()];
+}
+
+// A view with the map's proportions, inside the world, around the given box.
+function mapFrame(x, y, width, height) {
+  const w = clamp(Math.max(width, height * 2), MAP_WORLD.width / MAP_MAX_ZOOM, MAP_WORLD.width);
+  const h = w / 2;
+  return { x: clamp(x + width / 2 - w / 2, 0, MAP_WORLD.width - w), y: clamp(y + height / 2 - h / 2, 0, MAP_WORLD.height - h), width: w, height: h };
+}
+
+function mapAround(points) {
+  const xs = points.map((point) => point.x);
+  const ys = points.map((point) => point.y);
+  const [left, right, top, bottom] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+  const margin = Math.max((right - left) * 0.15, (bottom - top) * 0.15, 0.2);
+  return mapFrame(left - margin, top - margin, right - left + margin * 2, bottom - top + margin * 2);
+}
+
+function renderMap(items) {
+  const points = items.map((item) => ({ item, x: item.longitude + 180, y: 90 - item.latitude }));
+  const land = new URL("world.svg", document.querySelector('link[rel="stylesheet"][href$="styles.css"]').href).href;
+  const markers = svg("g");
+  const instructions = el("p", {
+    id: "map-instructions",
+    class: "muted small",
+    text: "Tab to focus the map, then use arrow keys to pan.",
+  });
+  const map = svg("svg", {
+    id: "map",
+    class: "map",
+    role: "group",
+    "aria-label": "Map of photos and videos",
+    "aria-describedby": "map-instructions",
+    preserveAspectRatio: "xMidYMid meet",
+  }, svg("image", { href: land, ...MAP_WORLD }), markers);
+  const summary = el("p", { id: "map-summary", class: "muted small", "aria-live": "polite" });
+  const grid = el("div", { class: "media-grid" });
+  const more = el("button", { class: "button ghost load-more", type: "button", text: "Show more" });
+  let view = mapAround(points);
+  let listed = [];
+  const list = () => {
+    const from = grid.children.length;
+    grid.append(...listed.slice(from, from + 60).map((point) => memoryTile(point.item)));
+    more.hidden = grid.children.length >= listed.length;
+  };
+  more.addEventListener("click", list);
+  const draw = () => {
+    map.setAttribute("viewBox", `${view.x} ${view.y} ${view.width} ${view.height}`);
+    markers.replaceChildren(
+      ...mapClusters(points, view).map((cluster) => {
+        const x = cluster.reduce((sum, point) => sum + point.x, 0) / cluster.length;
+        const y = cluster.reduce((sum, point) => sum + point.y, 0) / cluster.length;
+        const radius = view.width * (cluster.length > 99 ? 0.026 : cluster.length > 9 ? 0.021 : 0.017);
+        const label = svg("text", { x, y, "font-size": radius * 0.95, "text-anchor": "middle", "dominant-baseline": "central" });
+        label.textContent = String(cluster.length);
+        const marker = svg("g", { class: "marker", role: "button", tabindex: "0", "aria-label": `Zoom in on ${things(cluster.length)}` }, svg("circle", { cx: x, cy: y, r: radius, "stroke-width": radius * 0.15 }), label);
+        const zoomIn = () => {
+          const around = mapAround(cluster);
+          move(around.width < view.width ? around : mapFrame(x - view.width / 8, y - view.height / 8, view.width / 4, view.height / 4));
+        };
+        marker.addEventListener("click", zoomIn);
+        marker.addEventListener("keydown", (event) => {
+          if (event.key !== "Enter" && event.key !== " ") return;
+          event.preventDefault();
+          zoomIn();
+          map.focus();
+        });
+        return marker;
+      }),
+    );
+  };
+  const describe = () => {
+    listed = mapClusters(points, view).flat().sort((a, b) => takenTime(b.item) - takenTime(a.item));
+    summary.textContent = `${things(listed.length)} on this part of the map${listed.length < points.length ? ` (${points.length} in all)` : ""}.`;
+    grid.replaceChildren();
+    list();
+  };
+  const move = (next) => {
+    view = next;
+    draw();
+    describe();
+  };
+  const scale = (factor) => {
+    const [w, h] = [view.width * factor, view.height * factor];
+    move(mapFrame(view.x + (view.width - w) / 2, view.y + (view.height - h) / 2, w, h));
+  };
+  let drag = null;
+  map.setAttribute("tabindex", "0");
+  map.addEventListener("keydown", (event) => {
+    const direction = {
+      ArrowLeft: [-1, 0],
+      ArrowRight: [1, 0],
+      ArrowUp: [0, -1],
+      ArrowDown: [0, 1],
+    }[event.key];
+    if (!direction || event.target !== map) return;
+    event.preventDefault();
+    const [dx, dy] = direction;
+    move(mapFrame(view.x + dx * view.width * 0.1, view.y + dy * view.height * 0.1, view.width, view.height));
+  });
+  map.addEventListener("pointerdown", (event) => {
+    if (event.isPrimary && event.button === 0) drag = { x: event.clientX, y: event.clientY, view, moved: false };
+  });
+  map.addEventListener("pointermove", (event) => {
+    if (!drag || !event.isPrimary) return;
+    const [dx, dy] = [event.clientX - drag.x, event.clientY - drag.y];
+    if (!drag.moved && Math.hypot(dx, dy) < 5) return;
+    if (!drag.moved) map.setPointerCapture(event.pointerId); // only now, or markers would lose their clicks
+    drag.moved = true;
+    const unit = drag.view.width / map.clientWidth;
+    view = mapFrame(drag.view.x - dx * unit, drag.view.y - dy * unit, drag.view.width, drag.view.height);
+    draw();
+  });
+  const drop = () => {
+    if (drag && drag.moved) describe();
+    drag = null;
+  };
+  map.addEventListener("pointerup", drop);
+  map.addEventListener("pointercancel", drop);
+  move(view);
+  const button = (id, label, text, onclick) => el("button", { id, class: "icon-button", type: "button", "aria-label": label, title: label, onclick, text });
+  return [
+    el(
+      "div",
+      { class: "map-frame" },
+      map,
+      el(
+        "div",
+        { class: "map-buttons" },
+        button("map-in", "Zoom in", "+", () => scale(0.5)),
+        button("map-out", "Zoom out", "−", () => scale(2)),
+        button("map-all", "Show every place", "⤢", () => move(mapAround(points))),
+      ),
+    ),
+    instructions,
+    summary,
+    grid,
+    more,
+  ];
+}
+
+async function showMap() {
+  const ticket = routeTicket;
+  loading();
+  const { items } = await api("/api/map");
+  if (ticket !== routeTicket) return;
+  state.view = "map";
+  const header = libraryHeader("Map", "Where photos and videos were taken.");
+  setView(header, ...(items.length ? renderMap(items) : [emptyView("🗺", "Nothing on the map yet. Photos and videos uploaded with a location in them appear here.")]));
+}
+
+// ------------------------------------------------------------------- dates
+// A date taken as a datetime-local field wants it, showing the same time as formatTaken().
+function clockTime(value) {
+  const taken = value || "";
+  const time = Date.parse(taken);
+  if (!taken.endsWith("Z") || Number.isNaN(time)) return (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.exec(taken) || [""])[0];
+  return new Date(time - new Date(time).getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+}
+
+let datesIds = [];
+let fixingDates = false;
+// Names one correction, so that saving it again after a lost answer does not apply it twice.
+let datesAttempt = { change: "", id: "" };
+
+function openDates(ids) {
+  if (!ids.length || !state.album || fixingDates) return;
+  datesIds = ids;
+  datesAttempt = { change: "", id: "" };
+  const item = state.items.find((entry) => entry.id === ids[0]);
+  const zones = $("#dates-zones");
+  if (!zones.children.length && Intl.supportedValuesOf) zones.append(...["UTC", ...Intl.supportedValuesOf("timeZone")].map((value) => el("option", { value })));
+  $("#dates-form").reset();
+  $("#dates-summary").textContent = ids.length === 1 && item ? `“${item.title}” — ${item.taken_at ? `taken ${formatTaken(item.taken_at)}` : "no date taken, sorted by its upload time"}.` : `${things(ids.length)} selected.`;
+  $("#dates-taken").value = item ? clockTime(item.taken_at) : "";
+  $("#dates-zone").value = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+  $("#dates-error").hidden = true;
+  showDatesMode();
+  setDatesBusy(false);
+  $("#dates-dialog").showModal();
+}
+
+function showDatesMode() {
+  const mode = $("#dates-mode").value;
+  document.querySelectorAll("#dates-form [data-mode]").forEach((node) => {
+    node.hidden = node.dataset.mode !== mode;
+    // A field that is out of sight must not hold up the form.
+    node.querySelectorAll("input, select").forEach((field) => (field.disabled = node.hidden));
+  });
+  $("#dates-taken").required = mode === "set";
+  $("#dates-zone").required = mode === "zone";
+}
+
+function setDatesBusy(on) {
+  fixingDates = on;
+  const submit = $("#dates-submit");
+  submit.disabled = on;
+  submit.textContent = on ? "Saving…" : "Save";
+  $("#dates-dialog [data-close]").disabled = on;
+  setBusy(on);
+}
+
+function datesChange() {
+  const mode = $("#dates-mode").value;
+  if (mode === "set") return { taken_at: $("#dates-taken").value };
+  if (mode === "zone") return { timezone: $("#dates-zone").value.trim() };
+  if (mode === "reset") return { reset: true };
+  const minutes = Number($("#dates-days").value) * 1440 + Number($("#dates-hours").value) * 60 + Number($("#dates-minutes").value);
+  return { shift_minutes: minutes * Number($("#dates-direction").value) };
+}
+
+async function submitDates(event) {
+  event.preventDefault();
+  if (fixingDates || !state.album) return;
+  const albumId = state.album.id;
+  const change = datesChange();
+  if (datesAttempt.change !== JSON.stringify(change)) {
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    datesAttempt = { change: JSON.stringify(change), id: Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("") };
+  }
+  let done = 0;
+  let changed = 0;
+  let skipped = 0;
+  $("#dates-error").hidden = true;
+  setDatesBusy(true);
+  try {
+    for (const ids of chunked(datesIds, BULK_CHUNK)) {
+      const result = await api("/api/media/dates", { method: "POST", json: { ids, ...change, change_id: datesAttempt.id } });
+      done += ids.length;
+      changed += result.items.length;
+      skipped += result.skipped;
+    }
+  } catch (error) {
+    // What was corrected stays so; a retry (a shift, say) must only touch the rest.
+    datesIds = datesIds.slice(done);
+    setDatesBusy(false);
+    const node = $("#dates-error");
+    node.textContent = done ? `Corrected ${changed}, then: ${error.message} Save again for the other ${datesIds.length}.` : error.message;
+    node.hidden = false;
+    if (done) refreshAfterBulk(albumId, false);
+    return;
+  }
+  setDatesBusy(false);
+  $("#dates-dialog").close();
+  const kept = skipped ? ` — ${things(skipped)} without a date taken left alone` : "";
+  toast(changed ? `Corrected ${things(changed)}${kept}` : `Nothing to correct${kept}`);
+  if (state.view !== "album" || !state.album || state.album.id !== albumId) return;
+  if ($("#lightbox").hidden) setSelecting(false);
+  await showAlbum(albumId, true).catch(errorView);
+}
+
+// ------------------------------------------------------------------- trash
+async function showTrash() {
+  const ticket = routeTicket;
+  loading();
+  const { items, days } = await api("/api/trash");
+  if (ticket !== routeTicket) return;
+  state.view = "trash";
+  const note = `Deleted photos and videos stay here for ${plural(days, "day")}, then they are removed from the repository's current files. Git history keeps earlier commits.`;
+  if (!items.length) {
+    setView(libraryHeader("Trash", note), emptyView("🗑", "The trash is empty."));
+    return;
+  }
+  const act = async (buttons, ids, action, verb) => {
+    buttons.forEach((button) => (button.disabled = true));
+    let count = 0;
+    try {
+      for (const chunk of chunked(ids, BULK_CHUNK)) {
+        const result = await api(`/api/trash/${action}`, { method: "POST", json: { ids: chunk } });
+        count += action === "restore" ? result.restored : result.deleted;
+      }
+      toast(`${verb} ${things(count)}`);
+    } catch (error) {
+      toast(count ? `${verb} ${things(count)}, then: ${error.message}` : error.message, "error");
+    }
+    if (ticket === routeTicket) rerender();
+  };
+  const restore = (event, ids) => act([event.currentTarget], ids, "restore", "Restored");
+  const purge = (event, ids) => {
+    const button = event.currentTarget;
+    if (confirm(`Permanently delete ${things(ids.length)}? This cannot be undone in Pixel (git history keeps earlier commits).`)) act([button], ids, "delete", "Permanently deleted");
+  };
+  const all = items.map((item) => item.id);
+  setView(
+    libraryHeader(
+      "Trash",
+      note,
+      el("button", { id: "trash-restore-all", class: "button ghost", type: "button", onclick: (event) => restore(event, all), text: "Restore all" }),
+      el("button", { id: "trash-empty", class: "button danger", type: "button", onclick: (event) => purge(event, all), text: "Empty trash" }),
+    ),
+    el(
+      "ul",
+      { class: "rows" },
+      items.map((item) =>
+        el(
+          "li",
+          { class: "row", "data-id": item.id },
+          item.has_thumb ? el("img", { class: "row-thumb", src: `/api/trash/${encodeURIComponent(item.id)}/thumb`, alt: "", loading: "lazy" }) : el("span", { class: "row-thumb", "aria-hidden": "true", text: item.kind === "video" ? "🎬" : "🖼️" }),
+          el(
+            "div",
+            { class: "row-text" },
+            el("strong", { text: item.title }),
+            el("span", { class: "muted small", text: [item.album_title && `from “${item.album_title}”`, item.trashed_by && `deleted by @${item.trashed_by}`, `gone for good after ${formatDate(item.deleted_forever_at)}`].filter(Boolean).join(" · ") }),
+          ),
+          el(
+            "div",
+            { class: "row-buttons" },
+            el("button", { class: "button ghost", type: "button", "aria-label": `Restore ${item.title}`, onclick: (event) => restore(event, [item.id]), text: "Restore" }),
+            el("button", { class: "button ghost danger", type: "button", "aria-label": `Delete ${item.title} permanently`, onclick: (event) => purge(event, [item.id]), text: "Delete" }),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+// ----------------------------------------------------------------- storage
+async function showStorage() {
+  const ticket = routeTicket;
+  loading();
+  const data = await api("/api/capacity");
+  if (ticket !== routeTicket) return;
+  state.view = "storage";
+  const advice = {
+    ok: `GitHub recommends keeping repositories under ${formatBytes(data.recommended_bytes)}.`,
+    warning: `This is more than the ${formatBytes(data.recommended_bytes)} GitHub recommends. Stay under ${formatBytes(data.limit_bytes)}.`,
+    critical: `This is at or over the ${formatBytes(data.limit_bytes)} GitHub strongly recommends staying under. Start a new repository for new albums.`,
+  }[data.level];
+  const facts = [
+    ["Repository on GitHub", data.repository_bytes === null ? "not reported" : `${formatBytes(data.repository_bytes)} (with history; GitHub updates this with a delay)`],
+    ["Photos and videos", `${formatBytes(data.media_bytes)} in ${plural(data.media_count, "file")}`],
+    ["Trash", `${formatBytes(data.trash_bytes)} in ${plural(data.trash_count, "file")}`],
+    ["Room left", `about ${formatBytes(data.headroom_bytes)}`],
+    ["Largest upload", `${formatBytes(data.max_upload_bytes)} per file here; GitHub refuses files over ${formatBytes(data.github_file_bytes)}`],
+  ];
+  const table = (title, head, rows) =>
+    el(
+      "section",
+      { class: "memories" },
+      el("h2", { text: title }),
+      el("div", { class: "table-wrap" }, el("table", { class: "audit" }, el("thead", {}, el("tr", {}, head.map((text) => el("th", { text })))), el("tbody", {}, rows))),
+    );
+  setView(
+    libraryHeader("Storage", `How full ${state.session.repo} is.`),
+    el(
+      "section",
+      { id: "storage-level", class: `storage ${data.level}` },
+      el("p", {}, el("strong", { text: formatBytes(data.used_bytes) }), ` of ${formatBytes(data.limit_bytes)} used`),
+      el("progress", { max: data.limit_bytes, value: Math.min(data.used_bytes, data.limit_bytes), "aria-label": "Repository space used" }),
+      el("p", { class: "muted small", text: `${advice} Deleting does not shrink a repository, because git history keeps the files.` }),
+      el("dl", { class: "info-list" }, facts.flatMap(([term, value]) => [el("dt", { text: term }), el("dd", { text: value })])),
+    ),
+    data.albums.length
+      ? table("Largest albums", ["Album", "Items", "Size"], data.albums.map((album) => el("tr", {}, el("td", {}, el("a", { href: albumHash(album.id), text: album.title })), el("td", { text: String(album.count) }), el("td", { text: formatBytes(album.bytes) }))))
+      : null,
+    data.files.length
+      ? table("Largest files", ["File", "Album", "Size"], data.files.map((item) => el("tr", {}, el("td", {}, el("a", { href: mediaHash(item.album, item.id), text: item.filename || item.title })), el("td", { text: item.album_title }), el("td", { text: formatBytes(item.size) }))))
+      : null,
+  );
+}
+
+// ------------------------------------------------------------- share links
+let sharing = null; // the album the share dialog is about
+let shareDialogGeneration = 0;
+
+function openShareDialog(album) {
+  sharing = album;
+  shareDialogGeneration += 1;
+  $("#share-form").reset();
+  $("#share-days").value = "7";
+  $("#share-summary").textContent = `Anyone with the link can look at “${album.title}” without a GitHub account, until the link expires or you revoke it.`;
+  $("#share-new").hidden = false;
+  $("#share-result").hidden = true;
+  $("#share-error").hidden = true;
+  $("#share-submit").hidden = false;
+  $("#share-submit").disabled = false;
+  $("#share-dialog").showModal();
+}
+
+async function submitShare(event) {
+  event.preventDefault();
+  const submit = $("#share-submit");
+  if (!sharing || submit.hidden) return;
+  const album = sharing;
+  const generation = shareDialogGeneration;
+  const isCurrentDialog = () =>
+    generation === shareDialogGeneration &&
+    sharing === album &&
+    $("#share-dialog").open;
+  submit.disabled = true;
+  $("#share-error").hidden = true;
+  try {
+    const share = await api(`/api/albums/${encodeURIComponent(album.id)}/shares`, { method: "POST", json: { days: Number($("#share-days").value) } });
+    if (!isCurrentDialog()) return;
+    $("#share-link").value = new URL(share.link, location.href).href;
+    $("#share-expiry").textContent = `Works until ${formatDate(share.expires_at)}. Copy it now: Pixel does not keep the link, so it cannot show it again.`;
+    $("#share-new").hidden = true;
+    $("#share-result").hidden = false;
+    submit.hidden = true;
+    $("#share-link").select();
+  } catch (error) {
+    if (!isCurrentDialog()) return;
+    const node = $("#share-error");
+    node.textContent = error.message;
+    node.hidden = false;
+    submit.disabled = false;
+  }
+}
+
+async function copyShare() {
+  const field = $("#share-link");
+  let copied = false;
+  try {
+    await navigator.clipboard.writeText(field.value);
+    copied = true;
+  } catch (_) {
+    field.select(); // a dialog keeps the focus, so the older way works on the field itself
+    copied = document.execCommand("copy");
+  }
+  $("#share-copy").textContent = copied ? "Copied" : "Copy failed";
+  setTimeout(() => ($("#share-copy").textContent = "Copy"), 2000);
+}
+
+async function showShares() {
+  const ticket = routeTicket;
+  loading();
+  const { shares } = await api("/api/shares");
+  if (ticket !== routeTicket) return;
+  state.view = "shares";
+  const header = libraryHeader("Share links", "Links that show one album to people without a GitHub account. Create them from an album's ⋯ menu.");
+  if (!shares.length) {
+    setView(header, emptyView("🌐", "No share links yet."));
+    return;
+  }
+  const revoke = async (event, share) => {
+    const button = event.currentTarget;
+    if (!confirm(`Revoke this link to “${share.album_title || share.album}”? It stops working right away.`)) return;
+    button.disabled = true;
+    try {
+      await api(`/api/shares/${encodeURIComponent(share.id)}`, { method: "DELETE" });
+      toast("Share link revoked");
+      if (ticket === routeTicket) rerender();
+    } catch (error) {
+      toast(error.message, "error");
+      button.disabled = false;
+    }
+  };
+  const status = (share) => (share.revoked_at ? `revoked ${formatDate(share.revoked_at)}` : share.active ? `works until ${formatDate(share.expires_at)}` : `expired ${formatDate(share.expires_at)}`);
+  setView(
+    header,
+    el(
+      "ul",
+      { class: "rows" },
+      shares.map((share) =>
+        el(
+          "li",
+          { class: `row${share.active ? "" : " inactive"}`, "data-id": share.id },
+          el("div", { class: "row-text" }, el("strong", { text: share.album_title || "Deleted album" }), el("span", { class: "muted small", text: [status(share), share.created_by && `created by @${share.created_by}`].filter(Boolean).join(" · ") })),
+          share.active ? el("div", { class: "row-buttons" }, el("button", { class: "button ghost danger", type: "button", onclick: (event) => revoke(event, share), text: "Revoke" })) : null,
+        ),
+      ),
+    ),
+  );
+}
+
+// What someone with a share link sees: the album, and nothing else of Pixel.
+async function showShared(link) {
+  const ticket = routeTicket;
+  loading();
+  let album;
+  try {
+    album = await api(`/api/shared/${encodeURIComponent(link.id)}/open`, { method: "POST", json: { secret: link.secret } });
+  } catch (error) {
+    if (ticket !== routeTicket) return;
+    const gone = error.status === 404 || error.status === 422;
+    setView(
+      el(
+        "section",
+        { class: "empty" },
+        el("div", { class: "empty-icon", text: gone ? "⌛" : "⚠️" }),
+        el("h1", { text: gone ? "This link does not work" : "Something went wrong" }),
+        el("p", { class: "muted", text: gone ? "It may have expired or been revoked. Ask whoever sent it for a new one." : error.message }),
+      ),
+    );
+    return;
+  }
+  if (ticket !== routeTicket) return;
+  state.shared = link;
+  state.album = null;
+  state.items = sortItems(album.items);
+  state.view = "shared";
+  setView(
+    el(
+      "div",
+      { class: "view-header" },
+      el("div", { class: "view-title" }, el("h1", { text: album.title }), album.description ? el("p", { class: "muted", text: album.description }) : null, el("p", { class: "muted small", text: `Shared with you until ${formatDate(album.expires_at)}` })),
+      album.items.length > 1 ? el("div", { class: "header-actions" }, el("button", { id: "slideshow-button", class: "button ghost", type: "button", onclick: startSlideshow, text: "▶ Slideshow" })) : null,
+    ),
+    state.items.length ? el("div", { id: "media-grid", class: "media-grid" }, state.items.map((item, index) => tile(item, index))) : emptyView("📷", "This album is empty."),
+  );
+  $("#view").focus({ preventScroll: true });
+}
+
 // ------------------------------------------------------------- visitor log
 const auditFilters = { event: "", who: "" };
 
@@ -1977,6 +2803,7 @@ function auditWhat(event, titles) {
     event.fields && `changed ${event.fields.replace(/,/g, ", ")}`,
     event.size && formatBytes(event.size),
     event.need && `needs ${event.need}`,
+    event.share && `share link ${event.share}`,
   ]
     .filter(Boolean)
     .join(" · ");
@@ -2129,9 +2956,16 @@ async function route() {
   const hash = location.hash.replace(/^#/, "") || "/";
   const albumMatch = hash.match(/^\/album\/([^/]+)(?:\/([^/]+))?$/);
   const albumId = albumMatch ? decodePart(albumMatch[1]) : null;
-  const mediaId = albumMatch && albumMatch[2] ? decodePart(albumMatch[2]) : null;
+  const sharedMatch = hash.match(/^\/shared\/([^/]+)\/([^/]+)(?:\/([^/]+))?$/);
+  const opened = (albumMatch && albumMatch[2]) || (sharedMatch && sharedMatch[3]);
+  const mediaId = opened ? decodePart(opened) : null;
+  const shared = sharedMatch ? { id: decodePart(sharedMatch[1]), secret: decodePart(sharedMatch[2]) } : null;
+  const searchMatch = hash.match(/^\/search(?:\?(.*))?$/);
   const memoriesMatch = hash.match(/^\/memories(?:\/([1-9]\d{0,3}))?$/);
-  if (albumId && state.view === "album" && state.album && state.album.id === albumId) {
+  const onScreen =
+    (albumId && state.view === "album" && state.album && state.album.id === albumId) ||
+    (shared && state.view === "shared" && sharedHash(state.shared) === sharedHash(shared));
+  if (onScreen) {
     // Same album: only the photo viewer follows the link (back, forward, reload of a deep link).
     state.pushedViewer = false;
     syncViewer(mediaId);
@@ -2143,17 +2977,39 @@ async function route() {
   disableDrop();
   resetSelection();
   state.view = null;
+  state.shared = null;
   try {
+    if (shared) {
+      await showShared(shared);
+      if (ticket === routeTicket && state.view === "shared" && mediaId) syncViewer(mediaId);
+      return;
+    }
+    if (!state.session) {
+      loading();
+      await ensureSession();
+      if (ticket !== routeTicket) return;
+    }
     if (!state.session.access.can_view) {
       errorView(new ApiError(state.session.signed_in ? 403 : 401, `@${state.session.user ? state.session.user.login : ""} has no access to ${state.session.repo}.`));
       return;
     }
     if (albumId) await showAlbum(albumId);
     else if (memoriesMatch) await showMemories(memoriesMatch[1] ? Number(memoriesMatch[1]) : null);
+    else if (hash === "/timeline") await showTimeline();
+    else if (searchMatch) await showSearch(new URLSearchParams(searchMatch[1] || ""));
+    else if (hash === "/map") await showMap();
+    else if (hash === "/favourites") await showFavourites();
+    else if (hash === "/trash") await showTrash();
+    else if (hash === "/storage") await showStorage();
+    else if (hash === "/shares") await showShares();
     else if (hash === "/audit") await showAudit();
     else await showAlbums();
   } catch (error) {
     if (ticket !== routeTicket) return;
+    if (!state.session) {
+      setView(el("section", { class: "empty" }, el("h1", { text: "Pixel is unavailable" }), el("p", { class: "muted", text: error.message })));
+      return;
+    }
     if (error.status === 401 && state.session.signed_in) await loadSession();
     errorView(error);
   }
@@ -2184,6 +3040,7 @@ function onKeydown(event) {
     else if (event.key === "ArrowLeft") step(-1);
     else if (event.key === "ArrowRight") step(1);
     else if (event.key === "i" || event.key === "I") toggleInfo();
+    else if ((event.key === "f" || event.key === "F") && !$("#lightbox-favourite").hidden) toggleFavourite();
     else if (event.key === "+" || event.key === "=") zoomCentered(zoom.scale * 1.5);
     else if (event.key === "-") zoomCentered(zoom.scale / 1.5);
     else if (event.key === "0") zoomCentered(1);
@@ -2198,6 +3055,12 @@ function bind() {
   $("#signin-form").addEventListener("submit", signIn);
   $("#album-form").addEventListener("submit", saveAlbum);
   $("#move-form").addEventListener("submit", submitMove);
+  $("#dates-form").addEventListener("submit", submitDates);
+  $("#dates-mode").addEventListener("change", showDatesMode);
+  $("#dates-dialog").addEventListener("cancel", (event) => fixingDates && event.preventDefault());
+  $("#share-form").addEventListener("submit", submitShare);
+  $("#share-copy").addEventListener("click", copyShare);
+  $("#lightbox-favourite").addEventListener("click", toggleFavourite);
   $("#move-dialog").addEventListener("cancel", (event) => moving && event.preventDefault());
   document.querySelectorAll("dialog [data-close]").forEach((button) => button.addEventListener("click", () => button.closest("dialog").close()));
   $("#lightbox-close").addEventListener("click", () => closeLightbox());
@@ -2224,12 +3087,6 @@ function bind() {
 async function boot() {
   state.sort = savedSort();
   bind();
-  try {
-    await loadSession(true);
-  } catch (error) {
-    setView(el("section", { class: "empty" }, el("h1", { text: "Pixel is unavailable" }), el("p", { class: "muted", text: error.message })));
-    return;
-  }
   route();
 }
 

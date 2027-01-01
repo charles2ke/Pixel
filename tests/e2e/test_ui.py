@@ -265,6 +265,213 @@ def test_account_without_repository_access_is_refused(
     context.close()
 
 
+def test_favourites_ignore_responses_from_previous_session_generation(
+    stack: tuple[FakeGitHub, str], browser: Browser
+) -> None:
+    _, base = stack
+    context = new_context(browser, base)
+    page = context.new_page()
+    page.goto("/")
+    sign_in(page, OWNER)
+    expect(page.locator("#user-chip")).to_contain_text("@charles2ke")
+
+    result = page.evaluate(
+        """async () => {
+          const original = {
+            api,
+            session: state.session,
+            generation: state.sessionGeneration,
+            favourites: state.favourites,
+            items: state.items,
+            index: state.index,
+          };
+          try {
+            const accountA = {
+              ...state.session,
+              signed_in: true,
+              access: { ...state.session.access, can_write: true },
+              user: { ...state.session.user, login: "account-a" },
+            };
+            const accountB = { ...accountA, user: { ...accountA.user, login: "account-b" } };
+            state.session = accountA;
+            state.sessionGeneration += 1;
+            state.favourites = null;
+
+            const paths = [];
+            let resolveFirst;
+            api = (path) => {
+              paths.push(path);
+              return paths.length === 1
+                ? new Promise((resolve) => { resolveFirst = resolve; })
+                : Promise.resolve({ ids: ["fresh-account-a"] });
+            };
+            const loading = loadFavourites(true);
+            state.session = accountB;
+            state.sessionGeneration += 1;
+            state.session = accountA;
+            state.sessionGeneration += 1;
+            resolveFirst({ ids: ["stale-account-a"] });
+            await loading;
+            const loaded = [...state.favourites];
+
+            state.items = [{ id: "media-a" }];
+            state.index = 0;
+            state.favourites = new Set(["current-a"]);
+            const togglePaths = [];
+            let resolveToggle;
+            api = (path) => {
+              togglePaths.push(path);
+              return path === "/api/favourites/ids"
+                ? Promise.resolve({ ids: ["current-a"] })
+                : new Promise((resolve) => { resolveToggle = resolve; });
+            };
+            document.querySelector("#lightbox-favourite").disabled = false;
+            const toggling = toggleFavourite();
+            state.session = accountB;
+            state.sessionGeneration += 1;
+            state.session = accountA;
+            state.sessionGeneration += 1;
+            state.favourites = new Set(["current-a"]);
+            resolveToggle({});
+            await toggling;
+            const afterToggle = [...state.favourites];
+
+            const generationBeforePermissionChange = state.sessionGeneration;
+            api = () => Promise.resolve({
+              ...accountA,
+              access: { ...accountA.access, can_write: false },
+            });
+            await loadSession();
+            return {
+              paths, loaded, togglePaths, afterToggle,
+              clearedOnPermissionChange: state.favourites === null,
+              generationChanged: state.sessionGeneration > generationBeforePermissionChange,
+            };
+          } finally {
+            api = original.api;
+            state.session = original.session;
+            state.sessionGeneration = original.generation;
+            state.favourites = original.favourites;
+            state.items = original.items;
+            state.index = original.index;
+          }
+        }"""
+    )
+    assert result["paths"] == ["/api/favourites/ids", "/api/favourites/ids"]
+    assert result["loaded"] == ["fresh-account-a"]
+    assert result["togglePaths"] == ["/api/media/media-a/favourite", "/api/favourites/ids"]
+    assert result["afterToggle"] == ["current-a"]
+    assert result["clearedOnPermissionChange"]
+    assert result["generationChanged"]
+    context.close()
+
+
+def test_favourites_full_response_does_not_replace_newer_ids_cache(
+    stack: tuple[FakeGitHub, str], browser: Browser
+) -> None:
+    _, base = stack
+    context = new_context(browser, base)
+    page = context.new_page()
+    page.goto("/")
+    sign_in(page, OWNER)
+    expect(page.locator("#user-chip")).to_contain_text("@charles2ke")
+
+    result = page.evaluate(
+        """async () => {
+          const original = { api, favourites: state.favourites };
+          let resolveFull;
+          let resolveIds;
+          try {
+            api = (path) => path === "/api/favourites"
+              ? new Promise((resolve) => { resolveFull = resolve; })
+              : path === "/api/favourites/ids"
+                ? new Promise((resolve) => { resolveIds = resolve; })
+                : Promise.reject(new Error(path));
+
+            const fullRequest = loadFavourites();
+            const idsRequest = loadFavourites(true);
+            resolveIds({ ids: ["visible-favourite", "trashed-favourite"] });
+            const ids = await idsRequest;
+            const idsCache = state.favourites;
+            resolveFull({ items: [{ id: "visible-favourite" }] });
+            const visible = await fullRequest;
+
+            return {
+              ids,
+              visible: visible.map((item) => item.id),
+              cachePreserved: state.favourites === idsCache,
+              cachedIds: [...state.favourites],
+            };
+          } finally {
+            api = original.api;
+            state.favourites = original.favourites;
+          }
+        }"""
+    )
+    assert result == {
+        "ids": ["visible-favourite", "trashed-favourite"],
+        "visible": ["visible-favourite"],
+        "cachePreserved": True,
+        "cachedIds": ["visible-favourite", "trashed-favourite"],
+    }
+    context.close()
+
+
+def test_stale_share_response_does_not_replace_new_dialog(
+    stack: tuple[FakeGitHub, str], browser: Browser
+) -> None:
+    _, base = stack
+    context = new_context(browser, base)
+    page = context.new_page()
+    page.goto("/")
+    sign_in(page, OWNER)
+    expect(page.locator("#user-chip")).to_contain_text("@charles2ke")
+
+    result = page.evaluate(
+        """async () => {
+          const original = { api, sharing, generation: shareDialogGeneration };
+          const dialog = document.querySelector("#share-dialog");
+          let resolveFirst;
+          try {
+            document.querySelector("#share-link").value = "";
+            api = (path) => {
+              if (path !== "/api/albums/album-a/shares") throw new Error(path);
+              return new Promise((resolve) => { resolveFirst = resolve; });
+            };
+            openShareDialog({ id: "album-a", title: "Album A" });
+            const pending = submitShare(new Event("submit", { cancelable: true }));
+
+            dialog.close();
+            openShareDialog({ id: "album-b", title: "Album B" });
+            resolveFirst({ link: "/#/shared/album-a/secret", expires_at: "2027-01-05T00:00:00Z" });
+            await pending;
+            return {
+              open: dialog.open,
+              summary: document.querySelector("#share-summary").textContent,
+              resultVisible: !document.querySelector("#share-result").hidden,
+              submitVisible: !document.querySelector("#share-submit").hidden,
+              submitDisabled: document.querySelector("#share-submit").disabled,
+              link: document.querySelector("#share-link").value,
+            };
+          } finally {
+            if (dialog.open) dialog.close();
+            api = original.api;
+            sharing = original.sharing;
+            shareDialogGeneration = original.generation;
+          }
+        }"""
+    )
+    assert result == {
+        "open": True,
+        "summary": "Anyone with the link can look at “Album B” without a GitHub account, until the link expires or you revoke it.",
+        "resultVisible": False,
+        "submitVisible": True,
+        "submitDisabled": False,
+        "link": "",
+    }
+    context.close()
+
+
 def test_installable_on_iphone(stack: tuple[FakeGitHub, str], browser: Browser, album_url: str) -> None:
     _, base = stack
     context = new_context(
