@@ -660,7 +660,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"enabled": audit_log.enabled, "events": events, "next": cursor}
 
     @app.get("/api/health")
-    def health() -> dict[str, str]:
+    async def health() -> dict[str, str]:
         return {"status": "ok"}
 
     # ------------------------------------------------------------- static

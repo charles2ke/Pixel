@@ -2,15 +2,22 @@ from __future__ import annotations
 
 import io
 import json
+import math
+import os
+import shlex
 import struct
+import subprocess
+import sys
 import threading
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime
+from pathlib import Path
 from random import Random
 
+import anyio
 import pytest
 import requests
 from fastapi.testclient import TestClient
@@ -37,6 +44,101 @@ from tests.conftest import (
 from tests.fake_github import FakeGitHub, ServerThread
 
 SUMMER = "2024-07-14T18:32:05+02:00"
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "101", "1.5", "invalid"])
+def test_invalid_upload_limit_is_rejected(value: str) -> None:
+    with pytest.raises(RuntimeError, match="PIXEL_MAX_UPLOAD_MB"):
+        Settings.from_env({"PIXEL_REPO": DATA_REPO, "PIXEL_MAX_UPLOAD_MB": value})
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["0", "-1", "nan", "inf", "invalid", "1e100", str(math.nextafter(threading.TIMEOUT_MAX, math.inf))],
+)
+def test_invalid_audit_interval_is_rejected(value: str) -> None:
+    with pytest.raises(RuntimeError, match="PIXEL_AUDIT_FLUSH_SECONDS"):
+        Settings.from_env({"PIXEL_REPO": DATA_REPO, "PIXEL_AUDIT_FLUSH_SECONDS": value})
+
+
+@pytest.mark.parametrize("value", ["0.5", str(threading.TIMEOUT_MAX)])
+def test_valid_audit_interval(value: str) -> None:
+    settings = Settings.from_env({"PIXEL_REPO": DATA_REPO, "PIXEL_AUDIT_FLUSH_SECONDS": value})
+    assert settings.audit_flush_seconds == float(value)
+
+
+@pytest.mark.parametrize("value", ["1", "100"])
+def test_valid_upload_limit(value: str) -> None:
+    settings = Settings.from_env(
+        {"PIXEL_REPO": DATA_REPO, "PIXEL_MAX_UPLOAD_MB": value, "PIXEL_AUDIT_FLUSH_SECONDS": "0.5"}
+    )
+    assert settings.max_upload_bytes == int(value) * 1024 * 1024
+    assert settings.audit_flush_seconds == 0.5
+
+
+def test_health_is_available_without_authentication(client: TestClient) -> None:
+    response = client.get("/api/health")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+
+def test_health_does_not_wait_for_worker_pool(client: TestClient) -> None:
+    started = threading.Event()
+    release = threading.Event()
+
+    def occupy_worker() -> None:
+        started.set()
+        release.wait()
+
+    async def occupy_pool() -> None:
+        await anyio.to_thread.run_sync(occupy_worker)
+
+    async def set_pool_size(size: int) -> int:
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        previous = limiter.total_tokens
+        limiter.total_tokens = size
+        return previous
+
+    assert client.portal is not None
+    previous = client.portal.call(set_pool_size, 1)
+    worker = client.portal.start_task_soon(occupy_pool)
+    try:
+        assert started.wait(timeout=5)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            response_future = executor.submit(client.get, "/api/health")
+            try:
+                response = response_future.result(timeout=3)
+                assert response.status_code == 200
+                assert response.json() == {"status": "ok"}
+            finally:
+                release.set()
+    finally:
+        release.set()
+        worker.result(timeout=5)
+        client.portal.call(set_pool_size, previous)
+
+
+def test_container_healthcheck_bypasses_proxy(settings: Settings) -> None:
+    dockerfile = Path(__file__).resolve().parents[1] / "Dockerfile"
+    command = next(
+        line.strip()
+        for line in dockerfile.read_text().splitlines()
+        if line.strip().startswith("CMD python -c ")
+    )
+    args = shlex.split(command)
+    env = os.environ.copy()
+    env.update(
+        {
+            "http_proxy": "http://127.0.0.1:1",
+            "HTTP_PROXY": "http://127.0.0.1:1",
+            "no_proxy": "",
+            "NO_PROXY": "",
+        }
+    )
+    with ServerThread(create_app(settings)) as server:
+        env["PORT"] = str(server.port)
+        result = subprocess.run([sys.executable, *args[2:4]], env=env, capture_output=True, timeout=5)
+    assert result.returncode == 0, result.stderr.decode()
 
 
 def create_album(client: TestClient, title: str = "Holidays") -> str:
