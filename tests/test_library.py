@@ -30,6 +30,12 @@ from tests.test_api import create_album, exif, movie, photo, upload
 Github = tuple[FakeGitHub, str]
 
 
+def run_async(coroutine):
+    """Run async test exercise outside pytest's event-loop thread."""
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coroutine).result(timeout=30)
+
+
 @pytest.fixture
 def full(settings: Settings) -> Settings:
     return replace(settings, share_token=SHARE, map_enabled=True)
@@ -889,6 +895,54 @@ def test_share_snapshot_reload_does_not_block_unrelated_requests(
     assert reads == 1
 
 
+def test_warm_share_bypasses_blocked_snapshot_reload(
+    owner: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cold_album = create_album(owner, "Cold")
+    cold_media = upload(owner, cold_album, "cold.jpg", jpeg(), jpeg()).json()["id"]
+    cold = owner.post(f"/api/albums/{cold_album}/shares", json={"days": 1}).json()
+
+    warm_album = create_album(owner, "Warm")
+    warm_media = upload(owner, warm_album, "warm.jpg", jpeg(), jpeg()).json()["id"]
+    warm = owner.post(f"/api/albums/{warm_album}/shares", json={"days": 1}).json()
+
+    assert open_link(owner, warm["link"]).status_code == 200
+    assert open_link(owner, cold["link"]).status_code == 200
+
+    reading = threading.Event()
+    release = threading.Event()
+    original_cached = pixel.app.SharedAlbums._cached
+    original_read = pixel.app.SharedAlbums._read
+
+    def force_cold(self, share_id):
+        if share_id == cold["id"]:
+            return False, None
+        return original_cached(self, share_id)
+
+    def pause_cold(db, share_id):
+        if share_id == cold["id"]:
+            reading.set()
+            if not release.wait(timeout=15):
+                raise RuntimeError("snapshot wait timed out")
+        return original_read(db, share_id)
+
+    monkeypatch.setattr(pixel.app.SharedAlbums, "_cached", force_cold)
+    monkeypatch.setattr(pixel.app.SharedAlbums, "_read", staticmethod(pause_cold))
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        cold_url = f"/api/shared/{cold['id']}/media/{cold_media}/thumb"
+        cold_job = pool.submit(owner.get, cold_url)
+        try:
+            assert reading.wait(timeout=5)
+            warm_thumb = pool.submit(owner.get, f"/api/shared/{warm['id']}/media/{warm_media}/thumb")
+            warm_view = pool.submit(owner.get, f"/api/shared/{warm['id']}/media/{warm_media}/view")
+            assert warm_thumb.result(timeout=10).status_code == 200
+            assert warm_view.result(timeout=10).status_code == 200
+        finally:
+            release.set()
+        assert cold_job.result(timeout=15).status_code == 200
+
+
 def test_cancelled_share_open_preserves_throttle_reservations(
     owner: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -963,7 +1017,7 @@ def test_cancelled_share_open_preserves_throttle_reservations(
             release.set()
         assert await asyncio.to_thread(finished.wait, 5)
 
-    asyncio.run(exercise())
+    run_async(exercise())
 
 
 def test_shared_photo_burst_does_not_block_unrelated_requests(
@@ -980,7 +1034,7 @@ def test_shared_photo_burst_does_not_block_unrelated_requests(
     rendered_count = 0
     checked_count = 0
     original_render = images.render
-    original_granted = pixel.app.SharedAlbums.granted
+    original_granted_cached = pixel.app.SharedAlbums.granted_cached
 
     def pause_render(data, size):
         nonlocal rendered_count
@@ -992,9 +1046,9 @@ def test_shared_photo_burst_does_not_block_unrelated_requests(
             raise RuntimeError("render wait timed out")
         return original_render(data, size)
 
-    def track_granted(*args, **kwargs):
+    def track_granted_cached(*args, **kwargs):
         nonlocal checked_count
-        result = original_granted(*args, **kwargs)
+        result = original_granted_cached(*args, **kwargs)
         with lock:
             checked_count += 1
             if checked_count == 42:
@@ -1002,7 +1056,7 @@ def test_shared_photo_burst_does_not_block_unrelated_requests(
         return result
 
     monkeypatch.setattr(pixel.app.images, "render", pause_render)
-    monkeypatch.setattr(pixel.app.SharedAlbums, "granted", track_granted)
+    monkeypatch.setattr(pixel.app.SharedAlbums, "granted_cached", track_granted_cached)
     url = f"/api/shared/{share['id']}/media/{media}/thumb"
     with ThreadPoolExecutor(max_workers=43) as pool:
         jobs = [pool.submit(owner.get, url) for _ in range(42)]
@@ -1080,7 +1134,7 @@ def test_cancelled_photo_render_keeps_its_worker_until_finished(
         assert (await third).status_code == 200
         assert third_started.is_set()
 
-    asyncio.run(exercise())
+    run_async(exercise())
 
 
 def test_video_scan_semaphore_limits_first_time_downloads(
@@ -1142,7 +1196,7 @@ def test_video_scan_burst_does_not_block_unrelated_requests(
     assert cached_response.status_code == 200
 
     original_open_raw = pixel.app.open_raw
-    original_granted = pixel.app.SharedAlbums.granted
+    original_granted_cached = pixel.app.SharedAlbums.granted_cached
     scanning = threading.Event()
     all_checked = threading.Event()
     release = threading.Event()
@@ -1160,9 +1214,9 @@ def test_video_scan_burst_does_not_block_unrelated_requests(
                 raise RuntimeError("video scan wait timed out")
         return original_open_raw(*args, **kwargs)
 
-    def track_granted(*args, **kwargs):
+    def track_granted_cached(*args, **kwargs):
         nonlocal checked_count
-        result = original_granted(*args, **kwargs)
+        result = original_granted_cached(*args, **kwargs)
         with lock:
             checked_count += 1
             if checked_count == 42:
@@ -1170,7 +1224,7 @@ def test_video_scan_burst_does_not_block_unrelated_requests(
         return result
 
     monkeypatch.setattr(pixel.app, "open_raw", pause_scan)
-    monkeypatch.setattr(pixel.app.SharedAlbums, "granted", track_granted)
+    monkeypatch.setattr(pixel.app.SharedAlbums, "granted_cached", track_granted_cached)
     with ThreadPoolExecutor(max_workers=44) as pool:
         jobs = [pool.submit(owner.get, slow_url) for _ in range(42)]
         try:

@@ -185,6 +185,17 @@ class SharedAlbums:
             raise _unavailable()
         return self._load(share_id)
 
+    def granted_cached(self, share_id: str, grant: str | None) -> SharedAlbum | None:
+        """Return a warm, grant-validated snapshot without starting a repository read."""
+        if not grant or not hmac.compare_digest(grant.encode(), self.grant(share_id).encode()):
+            raise _unavailable()
+        found, shared = self._cached(share_id)
+        if found and shared is None:
+            raise _unavailable()
+        if shared is not None and _active(shared.share):
+            return shared
+        return None
+
     def _load(self, share_id: str) -> SharedAlbum:
         if self.db is None:
             raise _unavailable()

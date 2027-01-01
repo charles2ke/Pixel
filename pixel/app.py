@@ -1062,11 +1062,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         shared = shared_albums.granted(share_id, request.cookies.get(SHARE_COOKIE))
         return shared, shared.item(media_id)
 
-    @app.get("/api/shared/{share_id}/media/{media_id}/thumb")
-    async def shared_thumb(request: Request, share_id: str, media_id: str) -> Response:
-        shared, item = await asyncio.get_running_loop().run_in_executor(
+    def shared_item_cached(
+        request: Request, share_id: str, media_id: str
+    ) -> tuple[SharedAlbum, dict[str, Any]] | None:
+        shared = shared_albums.granted_cached(share_id, request.cookies.get(SHARE_COOKIE))
+        return (shared, shared.item(media_id)) if shared is not None else None
+
+    async def lookup_shared_item(
+        request: Request, share_id: str, media_id: str
+    ) -> tuple[SharedAlbum, dict[str, Any]]:
+        cached = shared_item_cached(request, share_id, media_id)
+        if cached is not None:
+            return cached
+        return await asyncio.get_running_loop().run_in_executor(
             share_snapshot_pool, shared_item, request, share_id, media_id
         )
+
+    @app.get("/api/shared/{share_id}/media/{media_id}/thumb")
+    async def shared_thumb(request: Request, share_id: str, media_id: str) -> Response:
+        shared, item = await lookup_shared_item(request, share_id, media_id)
         path = store.safe_media_path(settings, item.get("thumb"))
         return await rendered(
             path,
@@ -1078,9 +1092,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/shared/{share_id}/media/{media_id}/view")
     async def shared_view(request: Request, share_id: str, media_id: str) -> Response:
-        shared, item = await asyncio.get_running_loop().run_in_executor(
-            share_snapshot_pool, shared_item, request, share_id, media_id
-        )
+        shared, item = await lookup_shared_item(request, share_id, media_id)
         range_header = request.headers.get("range")
         if not range_header or range_header.replace(" ", "") == "bytes=0-":
             record(
