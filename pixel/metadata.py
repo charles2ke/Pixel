@@ -334,12 +334,13 @@ def _blank_boxes(
             b"sbgp",
             b"sgpd",
             b"esds",
+            b"hvcC",
             b"iods",
             b"schm",
             b"dfLa",
         ):
             # These containers and group descriptions have no validated
-            # playback-only layout here. Descriptors, scheme and FLAC boxes
+            # playback-only layout here. Descriptors, codec configurations, scheme and FLAC boxes
             # can include private metadata; do not expose their opaque payloads.
             return False
         elif kind == b"stsd":

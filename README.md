@@ -91,6 +91,8 @@ token, because the people opening a link have none of their own.
   The same restriction applies to `iods` descriptors and `schm` scheme boxes,
   including `schm` inside `sinf`, because they may carry private URLs.
   FLAC-in-MP4 `dfLa` boxes are refused until their metadata can be sanitized.
+  HEVC codec configurations (`hvcC`) are also refused until their arrays can be
+  checked for private metadata.
   QuickTime MOV files using `mhlr` handler classes or self-contained `alis`
   references are also refused (HTTP 415); these layouts are not yet supported
   by the share-link sanitizer. This restriction does not change repository

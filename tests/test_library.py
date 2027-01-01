@@ -1463,6 +1463,45 @@ def test_shared_videos_reject_es_descriptors(owner: TestClient, nested: bool, ki
         assert private not in response.content
 
 
+@pytest.mark.parametrize("kind", [b"hvc1", b"hev1", b"hev2"])
+@pytest.mark.parametrize("private", [b"", b"camera/+48.8584+002.2945"])
+def test_shared_videos_reject_unvalidated_hevc_configurations(
+    owner: TestClient, kind: bytes, private: bytes
+) -> None:
+    header = bytearray(23)
+    header[0] = 1
+    header[13], header[15], header[16], header[17], header[18], header[21] = (
+        0xF0,
+        0xFC,
+        0xFC,
+        0xF8,
+        0xF8,
+        0x0F,
+    )
+    arrays = b""
+    if private:
+        header[22] = 1
+        sei = b"\x4e\x01\x05" + bytes([16 + len(private)]) + bytes(range(16)) + private + b"\x80"
+        arrays = b"\x27\x00\x01" + struct.pack(">H", len(sei)) + sei
+    config = box(b"hvcC", bytes(header) + arrays)
+    entry = box(kind, bytes(78) + config)
+    description = box(b"stsd", bytes(4) + struct.pack(">I", 1) + entry)
+    data = place_video(media=box(b"minf", box(b"stbl", description)))
+    assert metadata.location_free_patches(data, "video/mp4") is None
+
+    album = create_album(owner)
+    media = upload(owner, album, "hevc.mp4", data).json()["id"]
+    share = owner.post(f"/api/albums/{album}/shares", json={"days": 1}).json()
+    assert open_link(owner, share["link"]).status_code == 200
+    url = f"/api/shared/{share['id']}/media/{media}/view"
+    offset = data.index(private) if private else 0
+    for headers in ({}, {"Range": f"bytes={offset}-{offset + 9}"}):
+        response = owner.get(url, headers=headers)
+        assert response.status_code == 415
+        if private:
+            assert private not in response.content
+
+
 @pytest.mark.parametrize("layout", ["iods", "schm", "sinf/schm"])
 @pytest.mark.parametrize("contents", ["empty", "no-url", "private-url"])
 def test_shared_videos_reject_unvalidated_url_boxes(owner: TestClient, layout: str, contents: str) -> None:
