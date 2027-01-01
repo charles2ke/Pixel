@@ -358,6 +358,32 @@ def _blank_boxes(
                 payload + 72 + shift : payload + 96 + shift
             ] != bytes(24):
                 return False
+        elif kind == b"tkhd":
+            version = data[payload] if payload < payload_end else -1
+            size = {0: 84, 1: 96}.get(version)
+            if size is None or payload_end - payload != size:
+                return False
+            flags = _uint(data, payload + 1, 3)
+            if flags & ~0xF:
+                return False
+            id_shift = 8 if version == 1 else 0
+            duration_shift = 12 if version == 1 else 0
+            if (
+                data[payload + 16 + id_shift : payload + 20 + id_shift] != bytes(4)
+                or data[payload + 24 + duration_shift : payload + 32 + duration_shift] != bytes(8)
+                or data[payload + 38 + duration_shift : payload + 40 + duration_shift] != bytes(2)
+            ):
+                return False
+        elif kind == b"mdhd":
+            version = data[payload] if payload < payload_end else -1
+            size = {0: 24, 1: 36}.get(version)
+            if size is None or payload_end - payload != size or data[payload + 1 : payload + 4] != bytes(3):
+                return False
+            shift = 12 if version == 1 else 0
+            if data[payload + 20 + shift] & 0x80 or data[
+                payload + 22 + shift : payload + 24 + shift
+            ] != bytes(2):
+                return False
         elif kind == b"colr" and keep is _SAMPLE_ENTRY_BOXES:
             if data[payload : payload + 4] in (b"prof", b"rICC"):
                 if not _add_patch(patches, position + 4, b"free"):

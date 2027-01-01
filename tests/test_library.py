@@ -1169,6 +1169,62 @@ def test_shared_video_validates_movie_header(owner: TestClient, version: int, si
         assert metadata.location_free_patches(box(b"moov", box(b"mvhd", bytes(invalid))), "video/mp4") is None
 
 
+@pytest.mark.parametrize(
+    ("kind", "version", "size"), [(b"tkhd", 0, 84), (b"tkhd", 1, 96), (b"mdhd", 0, 24), (b"mdhd", 1, 36)]
+)
+def test_shared_video_validates_track_and_media_headers(
+    owner: TestClient, kind: bytes, version: int, size: int
+) -> None:
+    header = bytearray(size)
+    header[0] = version
+    if kind == b"tkhd":
+        header[3] = 3
+
+    def video(payload: bytes) -> bytes:
+        handler = box(b"hdlr", bytes(8) + b"vide" + bytes(12))
+        track_header = box(kind, payload) if kind == b"tkhd" else b""
+        media_header = box(kind, payload) if kind == b"mdhd" else b""
+        return (
+            box(b"ftyp", b"mp42\x00\x00\x00\x00mp42isom")
+            + box(b"moov", box(b"trak", track_header + box(b"mdia", media_header + handler)))
+            + box(b"mdat", b"video samples")
+        )
+
+    assert metadata.location_free_patches(video(bytes(header)), "video/mp4") is not None
+    private = b"+48.8584+002.2945/ private filename"
+    unsafe = video(bytes(header) + private)
+    assert metadata.location_free_patches(unsafe, "video/mp4") is None
+    album = create_album(owner)
+    uploaded = upload(owner, album, "private.mp4", unsafe)
+    assert uploaded.status_code == 201
+    media = uploaded.json()["id"]
+    share = owner.post(f"/api/albums/{album}/shares", json={"days": 1}).json()
+    assert open_link(owner, share["link"]).status_code == 200
+    url = f"/api/shared/{share['id']}/media/{media}/view"
+    offset = unsafe.index(private)
+    for headers in ({}, {"Range": f"bytes={offset}-{offset + len(private) - 1}"}):
+        response = owner.get(url, headers=headers)
+        assert response.status_code == 415
+        assert private not in response.content
+
+    for invalid in (bytes(header[:-1]), bytes([2]) + bytes(header[1:]), bytes(header) + private):
+        assert metadata.location_free_patches(video(invalid), "video/mp4") is None
+    shift = 12 if version else 0
+    reserved = (
+        (16 + (8 if version else 0), 24 + shift, 38 + shift)
+        if kind == b"tkhd"
+        else (1, 20 + shift, 22 + shift)
+    )
+    for index in reserved:
+        invalid = bytearray(header)
+        invalid[index] = 0x80 if kind == b"mdhd" and index == 20 + shift else 1
+        assert metadata.location_free_patches(video(bytes(invalid)), "video/mp4") is None
+    if kind == b"tkhd":
+        invalid = bytearray(header)
+        invalid[2] = 1
+        assert metadata.location_free_patches(video(bytes(invalid)), "video/mp4") is None
+
+
 def test_video_scan_semaphore_limits_first_time_downloads(
     owner: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
