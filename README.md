@@ -97,6 +97,9 @@ token, because the people opening a link have none of their own.
   FLAC-in-MP4 `dfLa` boxes are refused until their metadata can be sanitized.
   HEVC codec configurations (`hvcC`) are also refused until their arrays can be
   checked for private metadata.
+  AV1 and VVC sample entries and codec configurations are refused until their
+  payloads can be checked for private metadata. Encrypted visual sample entries
+  (`encv`) are also refused because their original format may be ambiguous.
   QuickTime MOV files using `mhlr` handler classes or self-contained `alis`
   references are also refused (HTTP 415); these layouts are not yet supported
   by the share-link sanitizer. This restriction does not change repository

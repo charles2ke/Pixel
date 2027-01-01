@@ -231,9 +231,6 @@ _VISUAL_SAMPLE_ENTRIES = {
     b"mp4v",
     b"vp08",
     b"vp09",
-    b"av01",
-    b"encv",
-    b"dav1",
     b"dvav",
     b"dva1",
     b"apcn",
@@ -336,6 +333,8 @@ def _blank_boxes(
             b"sgpd",
             b"esds",
             b"hvcC",
+            b"vvcC",
+            b"av1C",
             b"iods",
             b"schm",
             b"dfLa",
@@ -343,6 +342,8 @@ def _blank_boxes(
             # These containers and group descriptions have no validated
             # playback-only layout here. Descriptors, codec configurations, scheme and FLAC boxes
             # can include private metadata; do not expose their opaque payloads.
+            return False
+        elif kind == b"frma" and data[payload:payload_end] in (b"av01", b"dav1", b"vvc1", b"vvi1"):
             return False
         elif kind == b"stsd":
             if not _blank_sample_descriptions(data, payload, payload_end, patches):
