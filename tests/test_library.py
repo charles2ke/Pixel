@@ -1137,6 +1137,38 @@ def test_cancelled_photo_render_keeps_its_worker_until_finished(
     run_async(exercise())
 
 
+@pytest.mark.parametrize("version,size", [(0, 100), (1, 112)])
+def test_shared_video_validates_movie_header(owner: TestClient, version: int, size: int) -> None:
+    header = bytearray(size)
+    header[0] = version
+    video = box(b"moov", box(b"mvhd", bytes(header))) + box(b"mdat", b"video samples")
+    assert metadata.location_free_patches(video, "video/mp4") is not None
+    private = b"+48.8584+002.2945/ private camera"
+    album = create_album(owner)
+    unsafe = (
+        box(b"ftyp", b"mp42\x00\x00\x00\x00mp42isom")
+        + box(b"moov", box(b"mvhd", bytes(header) + private))
+        + box(b"mdat", b"video samples")
+    )
+    uploaded = upload(owner, album, "private.mp4", unsafe)
+    assert uploaded.status_code == 201, uploaded.text
+    media = uploaded.json()["id"]
+    share = owner.post(f"/api/albums/{album}/shares", json={"days": 1}).json()
+    assert open_link(owner, share["link"]).status_code == 200
+    url = f"/api/shared/{share['id']}/media/{media}/view"
+    offset = unsafe.index(private)
+    for headers in ({}, {"Range": f"bytes={offset}-{offset + len(private) - 1}"}):
+        response = owner.get(url, headers=headers)
+        assert response.status_code == 415
+        assert private not in response.content
+    for invalid in (bytes(header[:-1]), bytes([2]) + bytes(header[1:]), bytes(header) + private):
+        assert metadata.location_free_patches(box(b"moov", box(b"mvhd", invalid)), "video/mp4") is None
+    for offset in (1, 26 + (12 if version else 0), 72 + (12 if version else 0)):
+        invalid = bytearray(header)
+        invalid[offset] = 1
+        assert metadata.location_free_patches(box(b"moov", box(b"mvhd", bytes(invalid))), "video/mp4") is None
+
+
 def test_video_scan_semaphore_limits_first_time_downloads(
     owner: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:

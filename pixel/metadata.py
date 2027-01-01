@@ -348,6 +348,16 @@ def _blank_boxes(
         elif kind == b"dref":
             if not _safe_data_references(data, payload, payload_end):
                 return False
+        elif kind == b"mvhd":
+            version = data[payload] if payload < payload_end else -1
+            size = {0: 100, 1: 112}.get(version)
+            if size is None or payload_end - payload != size or data[payload + 1 : payload + 4] != bytes(3):
+                return False
+            shift = 12 if version == 1 else 0
+            if data[payload + 26 + shift : payload + 36 + shift] != bytes(10) or data[
+                payload + 72 + shift : payload + 96 + shift
+            ] != bytes(24):
+                return False
         elif kind == b"colr" and keep is _SAMPLE_ENTRY_BOXES:
             if data[payload : payload + 4] in (b"prof", b"rICC"):
                 if not _add_patch(patches, position + 4, b"free"):

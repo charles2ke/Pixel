@@ -244,6 +244,14 @@ async function loadSession(visit = false) {
   if (favouritesChanged && current && !$("#lightbox").hidden) renderFavourite(current);
 }
 
+let sessionLoading = null;
+function ensureSession() {
+  if (!sessionLoading) {
+    sessionLoading = loadSession(true).finally(() => (sessionLoading = null));
+  }
+  return sessionLoading;
+}
+
 function renderChrome() {
   const session = state.session;
   const badge = $("#repo-badge");
@@ -2976,6 +2984,11 @@ async function route() {
       if (ticket === routeTicket && state.view === "shared" && mediaId) syncViewer(mediaId);
       return;
     }
+    if (!state.session) {
+      loading();
+      await ensureSession();
+      if (ticket !== routeTicket) return;
+    }
     if (!state.session.access.can_view) {
       errorView(new ApiError(state.session.signed_in ? 403 : 401, `@${state.session.user ? state.session.user.login : ""} has no access to ${state.session.repo}.`));
       return;
@@ -2993,6 +3006,10 @@ async function route() {
     else await showAlbums();
   } catch (error) {
     if (ticket !== routeTicket) return;
+    if (!state.session) {
+      setView(el("section", { class: "empty" }, el("h1", { text: "Pixel is unavailable" }), el("p", { class: "muted", text: error.message })));
+      return;
+    }
     if (error.status === 401 && state.session.signed_in) await loadSession();
     errorView(error);
   }
@@ -3070,12 +3087,6 @@ function bind() {
 async function boot() {
   state.sort = savedSort();
   bind();
-  try {
-    await loadSession(true);
-  } catch (error) {
-    setView(el("section", { class: "empty" }, el("h1", { text: "Pixel is unavailable" }), el("p", { class: "muted", text: error.message })));
-    return;
-  }
   route();
 }
 

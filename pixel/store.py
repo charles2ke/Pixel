@@ -8,7 +8,7 @@ Layout inside the data repository::
     data/_manifest/{albums,media}.json   GitDb manifests (cheap listing)
     media/{album_id}/{media_id}.{ext}    the original photo or video bytes
     media/{album_id}/{media_id}.thumb.jpg  thumbnail shown in the album grid
-    data/trash/{media_id}.json           a deleted photo/video that can still be restored
+    data/trash/{media_id}.json           a deleted photo/video, with pending file cleanup paths
     media/_trash/{media_id}.*            its files
     data/shares/{share_id}.json          an expiring share link (see shares.py)
     data/favourites/{login}.json         what one person marked as favourite (see library.py)
@@ -242,6 +242,23 @@ def media_files(settings: Settings, item: dict[str, Any], action: str = "delete"
             )
         files.append(path)
     return files
+
+
+def _pending_cleanup(settings: Settings, item: dict[str, Any]) -> dict[str, str]:
+    """Validate the durable file-cleanup journal attached to a trash record."""
+    if "trashed_cleanup" not in item:
+        return {}
+    pending = item["trashed_cleanup"]
+    if not isinstance(pending, dict):
+        raise StoreError("stored cleanup metadata is invalid; purge was aborted", 500)
+    if any(
+        safe_media_path(settings, path) is None
+        or not isinstance(sha, str)
+        or re.fullmatch(r"[0-9a-f]{40}", sha) is None
+        for path, sha in pending.items()
+    ):
+        raise StoreError("stored cleanup metadata is invalid; purge was aborted", 500)
+    return dict(pending)
 
 
 def refresh(db: GitDb, collection: str) -> None:
@@ -486,8 +503,9 @@ def delete_album(
             raise StoreError("remove the photos and videos first", 409)
         files = [path for item in items for path in media_files(settings, item)]
         title = album.get("title") or album["_id"]
+        source_shas: dict[str, str] = {}
         if items:
-            trashed = _copy_to_trash(settings, db, album, items, actor)
+            trashed, source_shas = _copy_to_trash(settings, db, album, items, actor)
             batch = db.batch(f"pixel: delete album {title} with {_describe(items)}")
             for item, document in zip(items, trashed, strict=True):
                 batch.delete(MEDIA, item["_id"])
@@ -498,11 +516,19 @@ def delete_album(
             db.collection(ALBUMS).delete(album["_id"], message=f"pixel: delete album {album_id}")
         # The whole folder goes, including files an interrupted earlier change left behind.
         folder = f"{settings.media_root}/{album['_id']}"
-        stale = set(tree_blobs(db, folder))
-        elsewhere = [path for path in files if not path.startswith(folder + "/")]
-        stale.update(_existing_files(db, elsewhere))
-        if stale:
-            commit_files(db, {}, sorted(stale), message=f"pixel: delete files of album {title}")
+        stale = tree_blobs(db, folder)
+        # Item paths are guarded by the hashes copied to the trash. Do not let
+        # the broad stale-file cleanup erase a newer replacement at those paths.
+        item_files = set(files)
+        cleanup = {path: sha for path, sha in stale.items() if path not in item_files}
+        cleanup.update(source_shas)
+        if cleanup:
+            commit_files(
+                db,
+                {},
+                message=f"pixel: delete files of album {title}",
+                delete_if_unchanged=cleanup,
+            )
     return len(items)
 
 
@@ -643,7 +669,7 @@ def update_media(db: GitDb, media_id: str, changes: dict[str, Any]) -> dict[str,
 
 def _copy_to_trash(
     settings: Settings, db: GitDb, album: dict[str, Any] | None, items: list[dict[str, Any]], actor: str
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """Copy the files of ``items`` to the trash folder and return their trash documents.
 
     The copies reuse the existing blobs, so no bytes are uploaded. Files that are
@@ -653,18 +679,23 @@ def _copy_to_trash(
     moves = {
         path: f"{folder}/{path.rsplit('/', 1)[1]}" for item in items for path in media_files(settings, item)
     }
-    copies = {moves[path]: sha for path, sha in _existing_files(db, moves).items()}
+    source_shas = _existing_files(db, moves)
+    copies = {moves[path]: sha for path, sha in source_shas.items()}
     if copies:
         commit_files(db, {}, message=f"pixel: copy {_describe(items)} to the trash", blobs=copies)
     trashed_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     documents = []
     for item in items:
         document = {**item, "trashed_at": trashed_at, "trashed_by": actor, "trashed_album": album}
+        item_paths = media_files(settings, item)
+        cleanup = {path: source_shas[path] for path in item_paths if path in source_shas}
+        cleanup.update({moves[path]: source_shas[path] for path in item_paths if path in source_shas})
+        document["trashed_cleanup"] = cleanup
         for field in FILE_FIELDS:
             if item.get(field) is not None:
                 document[field] = moves[item[field]]
         documents.append(document)
-    return documents
+    return documents, source_shas
 
 
 def _remove(
@@ -676,10 +707,11 @@ def _remove(
     actor: str = "",
 ) -> None:
     """Move ``items`` to the trash: documents (and a stale cover) in one commit, then their files."""
-    files = [path for item in items for path in media_files(settings, item)]
+    for item in items:
+        media_files(settings, item)
     gone = [str(item["_id"]) for item in items]
     label = _describe(items)
-    trashed = _copy_to_trash(settings, db, album, items, actor)
+    trashed, source_shas = _copy_to_trash(settings, db, album, items, actor)
     batch = db.batch(f"pixel: remove {label}")
     for item, document in zip(items, trashed, strict=True):
         batch.delete(MEDIA, item["_id"])
@@ -688,9 +720,13 @@ def _remove(
         others = siblings if siblings is not None else album_media(db, album["_id"])
         batch.put(ALBUMS, album["_id"], {**album, "cover": _first_other(others, gone)})
     batch.commit()
-    existing = _existing_files(db, files)
-    if existing:
-        commit_files(db, {}, sorted(existing), message=f"pixel: delete files of {label}")
+    if source_shas:
+        commit_files(
+            db,
+            {},
+            message=f"pixel: delete files of {label}",
+            delete_if_unchanged=source_shas,
+        )
 
 
 def delete_media(settings: Settings, db: GitDb, media_id: str, actor: str = "") -> dict[str, Any]:
@@ -788,7 +824,28 @@ def restore_media(settings: Settings, db: GitDb, ids: Any) -> list[dict[str, Any
             raise StoreError("a file of the selection is missing; nothing was restored", 409)
         label = _describe(items)
         copies = {moves[path]: sha for path, sha in existing.items()}
-        commit_files(db, {}, message=f"pixel: copy {label} back from the trash", blobs=copies)
+        destination_shas = _existing_files(db, copies)
+        overwritten = {path: sha for path, sha in destination_shas.items() if copies[path] != sha}
+        if overwritten:
+            raise StoreError("a file at the restore destination has changed; nothing was restored", 409)
+
+        prepare = db.batch(f"pixel: prepare restore cleanup {label}")
+        for item in items:
+            cleanup = _pending_cleanup(settings, item)
+            for path in media_files(settings, item, "restore"):
+                sha = existing.get(path)
+                if sha is not None:
+                    cleanup[path] = sha
+                    cleanup[moves[path]] = sha
+            prepare.put(TRASH, item["_id"], {**item, "trashed_cleanup": cleanup})
+        prepare.commit()
+        commit_files(
+            db,
+            {},
+            message=f"pixel: copy {label} back from the trash",
+            blobs=copies,
+            write_if_unchanged={path: destination_shas.get(path) for path in copies},
+        )
 
         batch = db.batch(f"pixel: restore {label}")
         for album_id, members in by_album.items():
@@ -809,7 +866,12 @@ def restore_media(settings: Settings, db: GitDb, ids: Any) -> list[dict[str, Any
             batch.put(MEDIA, item["_id"], document)
         batch.commit()
         try:
-            commit_files(db, {}, sorted(existing), message=f"pixel: remove restored {label} from the trash")
+            commit_files(
+                db,
+                {},
+                message=f"pixel: remove restored {label} from the trash",
+                delete_if_unchanged=existing,
+            )
         except GitDbError as exc:
             # The restore itself is complete; only unreferenced copies stay behind.
             log.warning("restored %s but could not clear the trash copies: %s", label, exc)
@@ -820,8 +882,34 @@ def _purge(settings: Settings, db: GitDb, items: list[dict[str, Any]]) -> None:
     files = [path for item in items for path in media_files(settings, item)]
     label = _describe(items)
     existing = _existing_files(db, files)
-    if existing:
-        commit_files(db, {}, sorted(existing), message=f"pixel: permanently delete files of {label}")
+    cleanup: dict[str, str] = {}
+    for item in items:
+        pending = _pending_cleanup(settings, item)
+        cleanup.update(pending)
+        if "trashed_cleanup" in item:
+            if any(path in existing and path not in pending for path in media_files(settings, item)):
+                raise StoreError("stored cleanup metadata is incomplete; purge was aborted", 500)
+        else:
+            for path in media_files(settings, item):
+                sha = existing.get(path)
+                if sha is None:
+                    continue
+                cleanup[path] = sha
+                album_id = item.get("album")
+                if isinstance(album_id, str):
+                    try:
+                        album_id = validate_id(album_id)
+                    except ValidationError:
+                        continue
+                    source = f"{settings.media_root}/{album_id}/{path.rsplit('/', 1)[1]}"
+                    cleanup[source] = sha
+    if cleanup:
+        commit_files(
+            db,
+            {},
+            message=f"pixel: permanently delete files of {label}",
+            delete_if_unchanged=cleanup,
+        )
     batch = db.batch(f"pixel: permanently delete {label}")
     for item in items:
         batch.delete(TRASH, item["_id"])

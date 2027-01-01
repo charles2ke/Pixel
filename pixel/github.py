@@ -122,34 +122,63 @@ def commit_files(
     *,
     message: str,
     blobs: Mapping[str, str] | None = None,
+    delete_if_unchanged: Mapping[str, str] | None = None,
+    write_if_unchanged: Mapping[str, str | None] | None = None,
     retries: int = 3,
 ) -> str | None:
     """Commit binary files (and removals) to ``db``'s branch in one commit.
 
     ``blobs`` places already uploaded blobs (``{path: sha}``) without sending
     their bytes again, which is how files are copied when media moves between
-    albums. Blobs are uploaded once; when another writer moved the branch the
-    tree is rebuilt on the new head and the non-forced ref update retried.
+    albums. Guarded writes and deletes are checked against each retry's parent
+    tree, so a replacement file is not overwritten or removed after another
+    writer advances the branch.
+    Blobs are uploaded once; when another writer moved the branch the tree is
+    rebuilt on the new head and the non-forced ref update retried.
     Returns the new commit sha, or ``None`` when there was nothing to commit.
     """
     client = db.client
     repo = db.repo
     shas: dict[str, str] = dict(blobs or {})
+    guarded_deletes = dict(delete_if_unchanged or {})
+    guarded_writes = dict(write_if_unchanged or {})
+    unconditional_deletes = set(deletes) - guarded_deletes.keys()
     for path, data in puts.items():
         shas[path] = create_blob(db, data)
-    if not shas and not deletes:
+    if not shas and not unconditional_deletes and not guarded_deletes and not guarded_writes:
         return None
     entries: list[dict[str, Any]] = [
         {"path": path, "mode": BLOB_MODE, "type": "blob", "sha": sha} for path, sha in shas.items()
     ]
-    entries.extend({"path": path, "mode": BLOB_MODE, "type": "blob", "sha": None} for path in deletes)
 
     last_error: GitDbError | None = None
     for attempt in range(max(0, retries) + 1):
         head = db.resolve_ref(refresh=True)
         base_tree = client.get_json(f"/repos/{repo}/git/commits/{head}")["tree"]["sha"]
+        current_deletes = set(unconditional_deletes)
+        if guarded_deletes or guarded_writes:
+            current: dict[str, str] = {}
+            snapshot = db.at(head)
+            folders = {path.rpartition("/")[0] for path in guarded_deletes.keys() | guarded_writes.keys()}
+            for folder in folders:
+                current.update(tree_blobs(snapshot, folder))
+            changed_writes = [
+                path for path, expected in guarded_writes.items() if current.get(path) != expected
+            ]
+            if changed_writes:
+                raise ConflictError("files changed before restore; retry the operation")
+            current_deletes.update(path for path, sha in guarded_deletes.items() if current.get(path) == sha)
+        if not shas and not current_deletes:
+            return None
+        attempt_entries = [
+            *entries,
+            *(
+                {"path": path, "mode": BLOB_MODE, "type": "blob", "sha": None}
+                for path in sorted(current_deletes)
+            ),
+        ]
         tree = client.request(
-            "POST", f"/repos/{repo}/git/trees", json={"base_tree": base_tree, "tree": entries}
+            "POST", f"/repos/{repo}/git/trees", json={"base_tree": base_tree, "tree": attempt_entries}
         ).json()
         body: dict[str, Any] = {"message": message, "tree": tree["sha"], "parents": [head]}
         commit = client.request("POST", f"/repos/{repo}/git/commits", json=body).json()

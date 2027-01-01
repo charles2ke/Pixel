@@ -443,6 +443,7 @@ def test_share_link_opens_without_github_until_revoked(
     for control in ("#select-button", "#album-menu", "#upload-input"):
         expect(guest.locator(control)).to_have_count(0)
     guest.wait_for_load_state("networkidle")
+    assert not [url for url in addresses if "/api/session" in url]
     shot(guest, "41-shared-album")
     guest.locator(".tile").first.click()
     wait_for_photo(guest)
@@ -485,6 +486,135 @@ def test_share_link_opens_without_github_until_revoked(
     assert {"create_share", "open_share", "view_shared_media", "revoke_share", "share_denied"} <= set(
         audited(page)
     )
+    context.close()
+
+
+@pytest.mark.parametrize("photo_link", [False, True])
+def test_shared_route_survives_session_failure_and_navigation_retries(
+    stack: tuple[FakeGitHub, str], browser: Browser, photo_link: bool
+) -> None:
+    _, base = stack
+    context = new_context(browser, base)
+    page = context.new_page()
+    session_requests: list[str] = []
+    page.on(
+        "request",
+        lambda request: session_requests.append(request.url) if "/api/session" in request.url else None,
+    )
+    page.route(
+        "**/api/session*", lambda route: route.fulfill(status=503, json={"detail": "session failed"}), times=1
+    )
+
+    def open_share(route: Route) -> None:
+        assert route.request.post_data_json == {"secret": "secret"}
+        route.fulfill(
+            json={
+                "title": "Shared album",
+                "expires_at": "2030-01-01T00:00:00Z",
+                "items": [{"id": "photo", "title": "Shared photo", "kind": "photo"}],
+            }
+        )
+
+    page.route("**/api/shared/link/open", open_share)
+    link = "/#/shared/link/secret" + ("/photo" if photo_link else "")
+    page.goto(link)
+    expect(page.get_by_role("heading", name="Shared album")).to_be_visible()
+    if photo_link:
+        expect(page.locator("#lightbox")).to_be_visible()
+        expect(page.locator("#lightbox-share")).to_be_hidden()
+    page.wait_for_load_state("networkidle")
+    assert session_requests == []
+
+    page.evaluate("() => { location.hash = '#/'; }")
+    expect(page.get_by_role("heading", name="Pixel is unavailable")).to_be_visible()
+    assert len(session_requests) == 1
+    page.evaluate("(hash) => { location.hash = hash; }", link.split("#", 1)[1])
+    expect(page.get_by_role("heading", name="Shared album")).to_be_visible()
+    assert len(session_requests) == 1
+    page.evaluate("() => { location.hash = '#/'; }")
+    expect(page.get_by_role("heading", name="This album is private")).to_be_visible()
+    expect(page.locator("#repo-badge")).to_be_visible()
+    assert len(session_requests) == 2
+    context.close()
+
+
+def test_delayed_session_does_not_block_or_replace_shared_route(
+    stack: tuple[FakeGitHub, str], browser: Browser
+) -> None:
+    _, base = stack
+    context = new_context(browser, base)
+    page = context.new_page()
+    page.add_init_script("""(() => {
+      const originalFetch = window.fetch;
+      let first = true;
+      window.sessionCalls = 0;
+      window.fetch = (...args) => {
+        if (args[0].startsWith('/api/session')) {
+          window.sessionCalls += 1;
+          if (!first) return originalFetch(...args);
+          first = false;
+          return new Promise((resolve) => {
+            window.failSession = () => resolve(new Response(JSON.stringify({detail: 'session failed'}), {
+              status: 503, headers: {'Content-Type': 'application/json'}
+            }));
+          });
+        }
+        return originalFetch(...args);
+      };
+    })();""")
+    page.route(
+        "**/api/shared/link/open",
+        lambda route: route.fulfill(
+            json={
+                "title": "Shared album",
+                "expires_at": "2030-01-01T00:00:00Z",
+                "items": [{"id": "photo", "title": "Shared photo", "kind": "photo"}],
+            }
+        ),
+    )
+    page.goto("/#/shared/link/secret")
+    expect(page.get_by_role("heading", name="Shared album")).to_be_visible()
+    expect(page.locator(".tile")).to_have_count(1)
+    assert page.evaluate("() => window.sessionCalls") == 0
+    page.evaluate("() => { location.hash = '#/'; }")
+    page.wait_for_function("() => routedHash === '#/' && state.view === null && window.sessionCalls === 1")
+    expect(page.locator(".tile")).to_have_count(0)
+    page.evaluate("() => { location.hash = '#/shared/link/secret'; }")
+    expect(page.get_by_role("heading", name="Shared album")).to_be_visible()
+    page.evaluate("() => window.failSession()")
+    page.wait_for_function("() => sessionLoading === null")
+    expect(page.get_by_role("heading", name="Shared album")).to_be_visible()
+    page.evaluate("() => { location.hash = '#/'; }")
+    expect(page.get_by_role("heading", name="This album is private")).to_be_visible()
+    assert page.evaluate("() => window.sessionCalls") == 2
+    context.close()
+
+
+def test_repository_boot_session_failure_can_be_retried(
+    stack: tuple[FakeGitHub, str], browser: Browser
+) -> None:
+    _, base = stack
+    context = new_context(browser, base)
+    page = context.new_page()
+    page.route(
+        "**/api/session*", lambda route: route.fulfill(status=401, json={"detail": "session failed"}), times=1
+    )
+    page.route(
+        "**/api/shared/link/open",
+        lambda route: route.fulfill(
+            json={
+                "title": "Shared album",
+                "expires_at": "2030-01-01T00:00:00Z",
+                "items": [],
+            }
+        ),
+    )
+    page.goto("/#/")
+    expect(page.get_by_role("heading", name="Pixel is unavailable")).to_be_visible()
+    page.evaluate("() => { location.hash = '#/shared/link/secret'; }")
+    expect(page.get_by_role("heading", name="Shared album")).to_be_visible()
+    page.evaluate("() => { location.hash = '#/'; }")
+    expect(page.get_by_role("heading", name="This album is private")).to_be_visible()
     context.close()
 
 
