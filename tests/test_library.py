@@ -556,6 +556,9 @@ def test_inactive_share_reads_are_cached_with_a_fixed_limit(
     monkeypatch.setattr(shares.SharedAlbums, "_read", staticmethod(missing))
     albums = shares.SharedAlbums(full)
     share_ids = [uuid4().hex for _ in range(shares.MAX_CACHED + 1)]
+    monkeypatch.setattr(albums, "_share_ids", lambda _: frozenset(share_ids))
+    clock = [time.monotonic()]
+    monkeypatch.setattr(shares, "time", SimpleNamespace(monotonic=lambda: clock[0]))
 
     for _ in range(2):
         with pytest.raises(store.StoreError):
@@ -565,17 +568,220 @@ def test_inactive_share_reads_are_cached_with_a_fixed_limit(
     for _ in range(2):
         with pytest.raises(store.StoreError):
             albums._load("invalid/id")
-    assert reads.count("invalid/id") == 2
+    assert "invalid/id" not in reads
     assert "invalid/id" not in albums._cache
 
     for share_id in share_ids[1:]:
+        clock[0] += shares.CACHE_SECONDS / shares.MAX_UNCACHED_LOOKUPS
         with pytest.raises(store.StoreError):
             albums._load(share_id)
     assert len(albums._cache) == shares.MAX_CACHED
 
+    clock[0] += shares.CACHE_SECONDS / shares.MAX_UNCACHED_LOOKUPS
     with pytest.raises(store.StoreError):
         albums._load(share_ids[0])
     assert reads.count(share_ids[0]) == 2
+
+
+def test_unknown_share_ids_use_one_shared_index(github: Github, full: Settings, owner: TestClient) -> None:
+    from pixel import shares
+
+    album = create_album(owner)
+    created = owner.post(f"/api/albums/{album}/shares", json={"days": 1}).json()
+    cached = shares.SharedAlbums(full)
+    state, _ = github
+
+    def data_reads() -> int:
+        return sum(
+            method == "GET" and path.startswith(f"/repos/{DATA_REPO}/") for method, path in state.requests
+        )
+
+    with pytest.raises(store.StoreError) as invalid:
+        cached.open("invalid/id", "wrong")
+    assert invalid.value.status == 404
+    before = data_reads()
+
+    def unknown(_: int) -> None:
+        with pytest.raises(store.StoreError) as missing:
+            cached.open(uuid4().hex, "wrong")
+        assert missing.value.status == 404
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(unknown, range(100)))
+    assert data_reads() - before == 2  # one ref and one ID listing, no share document reads
+    assert not cached._cache
+    assert cached.open(created["id"], created["link"].rsplit("/", 1)[1])
+
+
+def test_share_index_refreshes_after_expiry_and_invalidation(
+    github: Github, full: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pixel import shares
+
+    cached = shares.SharedAlbums(full)
+    clock = [time.monotonic()]
+    monkeypatch.setattr(shares, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    state, _ = github
+
+    def missing() -> None:
+        with pytest.raises(store.StoreError) as error:
+            cached.open(uuid4().hex, "wrong")
+        assert error.value.status == 404
+
+    missing()
+    first = len(state.requests)
+    missing()
+    assert len(state.requests) == first
+    clock[0] += shares.CACHE_SECONDS + 1
+    missing()
+    assert len(state.requests) == first + 2
+    cached.clear()
+    missing()
+    assert len(state.requests) == first + 4
+
+
+def test_rotating_share_ids_and_client_addresses_do_not_repeat_repository_reads(
+    github: Github, owner: TestClient
+) -> None:
+    from fastapi import Response
+    from starlette.requests import Request
+
+    route = next(
+        route for route in owner.app.routes if getattr(route, "path", "") == "/api/shared/{share_id}/open"
+    )
+    state, _ = github
+    before = len(state.requests)
+
+    async def exercise() -> None:
+        for i in range(100):
+            share_id = uuid4().hex
+            request = Request(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": f"/api/shared/{share_id}/open",
+                    "headers": [],
+                    "client": (f"192.0.2.{i + 1}", 1234),
+                }
+            )
+            with pytest.raises(store.StoreError) as error:
+                await route.endpoint(request, Response(), share_id, {"secret": "wrong"})
+            assert error.value.status == 404
+
+    run_async(exercise())
+    assert len(state.requests) - before == 2
+
+
+def test_failed_share_index_reads_are_rate_bounded(full: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pixel import shares
+
+    cached = shares.SharedAlbums(full)
+    assert cached.db is not None
+    attempts = 0
+    clock = [time.monotonic()]
+    monkeypatch.setattr(shares, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def fail(*, refresh: bool) -> str:
+        nonlocal attempts
+        attempts += 1
+        raise RuntimeError("repository unavailable")
+
+    monkeypatch.setattr(cached.db, "resolve_ref", fail)
+    with pytest.raises(RuntimeError, match="repository unavailable"):
+        cached.open(uuid4().hex, "wrong")
+    for _ in range(50):
+        with pytest.raises(store.StoreError) as error:
+            cached.open(uuid4().hex, "wrong")
+        assert error.value.status == 503
+    assert attempts == 1
+    clock[0] += shares.CACHE_SECONDS + 1
+    with pytest.raises(RuntimeError, match="repository unavailable"):
+        cached.open(uuid4().hex, "wrong")
+    assert attempts == 2
+
+
+def test_share_index_invalidation_during_reservation_does_not_leave_a_cooldown(
+    full: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pixel import shares
+
+    cached = shares.SharedAlbums(full)
+    reserve = cached._reserve_lookup
+
+    def invalidate_and_reserve() -> None:
+        cached.clear()
+        reserve()
+
+    monkeypatch.setattr(cached, "_reserve_lookup", invalidate_and_reserve)
+    for _ in range(2):
+        with pytest.raises(store.StoreError) as error:
+            cached.open(uuid4().hex, "wrong")
+        assert error.value.status == 404
+    assert cached._index is not None
+    assert len(cached._lookups) == 1
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_share_capacity_errors_do_not_count_as_bad_secret_attempts(
+    owner: TestClient, monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    failed_attempts = []
+    finish = pixel.app.LoginThrottle.finish
+
+    def unavailable(self, share_id, secret):
+        raise store.StoreError("Try again later.", status)
+
+    def track_finish(throttle, client, *, failed):
+        failed_attempts.append(failed)
+        finish(throttle, client, failed=failed)
+
+    monkeypatch.setattr(pixel.app.SharedAlbums, "open", unavailable)
+    monkeypatch.setattr(pixel.app.LoginThrottle, "finish", track_finish)
+    for _ in range(35):
+        response = owner.post(f"/api/shared/{uuid4().hex}/open", json={"secret": "wrong"})
+        assert response.status_code == status
+    assert failed_attempts == [False] * 35
+
+
+def test_uncached_share_reads_have_a_global_budget(
+    full: Settings, owner: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pixel import shares
+
+    album = create_album(owner)
+    created = owner.post(f"/api/albums/{album}/shares", json={"days": 1}).json()
+    cached = shares.SharedAlbums(full)
+    secret = created["link"].rsplit("/", 1)[1]
+    assert cached.open(created["id"], secret)
+    clock = [time.monotonic()]
+    monkeypatch.setattr(shares, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    ids = frozenset(uuid4().hex for _ in range(shares.MAX_UNCACHED_LOOKUPS + 1))
+    monkeypatch.setattr(cached, "_share_ids", lambda _: ids)
+    reads = 0
+
+    def missing(_: object, share_id: str) -> shares.SharedAlbum:
+        nonlocal reads
+        reads += 1
+        raise shares._unavailable()
+
+    monkeypatch.setattr(shares.SharedAlbums, "_read", staticmethod(missing))
+    statuses = []
+    for share_id in ids:
+        with pytest.raises(store.StoreError) as error:
+            cached.open(share_id, "wrong")
+        statuses.append(error.value.status)
+    assert reads == shares.MAX_UNCACHED_LOOKUPS - 2  # initial index and snapshot also use the budget
+    assert 429 in statuses
+    assert cached.open(created["id"], secret)
+    cached.clear()
+    with pytest.raises(store.StoreError) as error:
+        cached.open(next(iter(ids)), "wrong")
+    assert error.value.status == 429  # invalidation cannot reset the global budget
+    clock[0] += shares.CACHE_SECONDS + 1
+    with pytest.raises(store.StoreError) as error:
+        cached.open(next(iter(ids)), "wrong")
+    assert error.value.status == 404
+    assert reads == shares.MAX_UNCACHED_LOOKUPS - 1
 
 
 def test_inactive_share_cache_refreshes_by_ttl_and_clear(

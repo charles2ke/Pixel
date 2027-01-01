@@ -78,6 +78,10 @@ token, because the people opening a link have none of their own.
   to 365 days. It is shown once: pixel stores only a hash of its secret.
 * *Share links* on the albums page (admins) lists every link and revokes them. Expiry and
   revocation are checked on every request.
+  Unknown IDs are rejected against a shared index refreshed at most every 30
+  seconds (or after a repository change through Pixel). Uncached lookups share
+  a process-wide limit of 30 per 30 seconds; excess lookups return HTTP 429
+  without affecting already cached links.
 * Visitors see the album's title and description, and each item's title,
   caption and date (a title that is still the file name shows as *Photo* or *Video*). They get no originals, file names, camera or location.
   Photos are sent as re-encoded JPEGs without their metadata (animated ones as a

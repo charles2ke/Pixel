@@ -1015,8 +1015,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         failed = False
         try:
             shared = shared_albums.open(share_id, secret)
-        except store.StoreError:
-            failed = True
+        except store.StoreError as exc:
+            failed = exc.status == 404
             record(request, None, "share_denied", share=share_id)
             raise
         finally:

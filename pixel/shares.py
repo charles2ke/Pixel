@@ -13,6 +13,7 @@ import hmac
 import secrets
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -20,6 +21,7 @@ from typing import Any
 from gitdb import GitDb
 
 from .config import Settings
+from .github import tree_blobs
 from .store import (
     ALBUMS,
     SHARES,
@@ -38,6 +40,7 @@ MAX_DAYS = 365
 #: drop it at once, so this only delays changes made directly on GitHub.
 CACHE_SECONDS = 30
 MAX_CACHED = 64
+MAX_UNCACHED_LOOKUPS = 30
 
 
 def _digest(secret: str) -> str:
@@ -159,6 +162,9 @@ class SharedAlbums:
         self._lock = threading.Lock()
         self._cache: dict[str, tuple[float, SharedAlbum | None]] = {}
         self._generation = 0
+        self._index: tuple[float, frozenset[str]] | None = None
+        self._index_retry_at = 0.0
+        self._lookups: deque[float] = deque()
         #: Lets one request read an album while the others (its thumbnails) wait for it.
         self._reading = threading.Lock()
 
@@ -166,6 +172,8 @@ class SharedAlbums:
         """Forget everything after a change, so that it shows immediately."""
         with self._lock:
             self._cache.clear()
+            self._index = None
+            self._index_retry_at = 0.0
             self._generation += 1
 
     def grant(self, share_id: str) -> str:
@@ -199,6 +207,10 @@ class SharedAlbums:
     def _load(self, share_id: str) -> SharedAlbum:
         if self.db is None:
             raise _unavailable()
+        try:
+            share_id = check_id(share_id, "share")
+        except StoreError as exc:
+            raise _unavailable() from exc
         found, shared = self._cached(share_id)
         if found and shared is None:
             raise _unavailable()
@@ -208,6 +220,9 @@ class SharedAlbums:
                 if found and shared is None:
                     raise _unavailable()
                 if not found:
+                    if share_id not in self._share_ids(self.db):
+                        raise _unavailable()
+                    self._reserve_lookup()
                     shared = self._read_and_cache(self.db, share_id)
         assert shared is not None
         if not _active(shared.share):
@@ -217,6 +232,36 @@ class SharedAlbums:
                     self._cache.pop(share_id, None)
             raise _unavailable()
         return shared
+
+    def _reserve_lookup(self) -> None:
+        """Bound repository work across all IDs and client addresses, including failures."""
+        with self._lock:
+            now = time.monotonic()
+            while self._lookups and self._lookups[0] <= now - CACHE_SECONDS:
+                self._lookups.popleft()
+            if len(self._lookups) >= MAX_UNCACHED_LOOKUPS:
+                raise StoreError("Too many share lookups. Try again later.", 429)
+            self._lookups.append(now)
+
+    def _share_ids(self, db: GitDb) -> frozenset[str]:
+        """Read one shared ID index, not a document for every guessed ID."""
+        with self._lock:
+            now = time.monotonic()
+            if self._index is not None and self._index[0] > now:
+                return self._index[1]
+            if self._index_retry_at > now:
+                raise StoreError("Share lookup is temporarily unavailable. Try again later.", 503)
+        self._reserve_lookup()
+        with self._lock:
+            generation = self._generation
+            self._index_retry_at = time.monotonic() + CACHE_SECONDS
+        snapshot = db.at(db.resolve_ref(refresh=True))
+        paths = tree_blobs(snapshot, snapshot.collection_path(SHARES))
+        ids = frozenset(share_id for path in paths if (share_id := GitDb.id_from_path(path)) is not None)
+        with self._lock:
+            if generation == self._generation:
+                self._index = (time.monotonic() + CACHE_SECONDS, ids)
+        return ids
 
     def _cached(self, share_id: str) -> tuple[bool, SharedAlbum | None]:
         with self._lock:
