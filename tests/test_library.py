@@ -1365,6 +1365,53 @@ def test_video_cleaning_refuses_damaged_files() -> None:
     )
 
 
+def test_video_patching_copies_each_affected_chunk_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    copies = 0
+
+    def counted_buffer(chunk: bytes) -> bytearray:
+        nonlocal copies
+        copies += 1
+        return bytearray(chunk)
+
+    monkeypatch.setattr(metadata, "bytearray", counted_buffer, raising=False)
+    data = b"x" * (256 * 1024)
+    patches: list[metadata.Patch] = [(i * 32, b"z" if i % 2 else 1) for i in range(4000)]
+    expected = bytearray(data)
+    for i in range(4000):
+        expected[i * 32] = ord("z") if i % 2 else 0
+    assert list(metadata.patched((data,), 0, patches)) == [bytes(expected)]
+    assert copies == 1
+
+
+@pytest.mark.parametrize("start", [0, 2, 10])
+def test_video_patching_preserves_overlaps_and_range_offsets(start: int) -> None:
+    data = b"abcdefghijklmnop"
+    patches: list[metadata.Patch] = [
+        (1, b"ABCD"),
+        (4, 4),
+        (7, b"XYZ"),
+        (15, 4),
+        (30, b"outside"),
+        (-2, b"1234"),
+        (11, 0),
+    ]
+    expected = b"34BC\x00\x00\x00XYZklmno\x00"
+    chunks = [data[start : start + 3], b"", data[start + 3 : start + 8], data[start + 8 :]]
+    result = list(metadata.patched(chunks, start, patches))
+    assert [len(chunk) for chunk in result] == [len(chunk) for chunk in chunks]
+    assert b"".join(result) == expected[start:]
+
+
+def test_video_patching_keeps_unaffected_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unexpected_buffer(chunk: bytes) -> bytearray:
+        pytest.fail("unaffected chunks must not be copied")
+
+    monkeypatch.setattr(metadata, "bytearray", unexpected_buffer, raising=False)
+    chunks = [b"unchanged", b"", b"also unchanged"]
+    result = list(metadata.patched(chunks, 100, [(0, b"outside"), (100, 0), (200, 10)]))
+    assert all(actual is original for actual, original in zip(result, chunks, strict=True))
+
+
 def test_video_cleaning_blanks_metadata_nested_in_mdia() -> None:
     private = b"nested-metadata-location"
     minf = box(

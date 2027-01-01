@@ -141,18 +141,19 @@ def patched(chunks: Iterable[bytes], start: int, patches: list[Patch]) -> Iterat
     position = start
     for chunk in chunks:
         end = position + len(chunk)
+        changed = None
         for offset, replacement in patches:
             length = replacement if isinstance(replacement, int) else len(replacement)
             first, last = max(offset, position), min(offset + length, end)
             if first < last:
-                changed = bytearray(chunk)
+                if changed is None:
+                    changed = bytearray(chunk)
                 if isinstance(replacement, bytes):
                     value = replacement[first - offset : last - offset]
                 else:
                     value = bytes(last - first)
                 changed[first - position : last - position] = value
-                chunk = bytes(changed)
-        yield chunk
+        yield bytes(changed) if changed is not None else chunk
         position = end
 
 
